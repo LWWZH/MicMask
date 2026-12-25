@@ -294,6 +294,18 @@ class TtsEngine(private val assetsDir: File, private val modelDir: File) {
         return cur
     }
 
+    /**
+     * 取 Result 第 i 个输出的 OnnxTensor（**不要**用 `.value`：那会把整块数据拷成
+     * 嵌套 Java 数组；K/V 缓存每步都这样拷再装箱，是 AR 循环最大的开销）。
+     */
+    private fun out(r: OrtSession.Result, i: Int): OnnxTensor = r.get(i) as OnnxTensor
+
+    /** 本次合成临时建的输入张量，结束时统一 close，避免每步漏原生内存。 */
+    private inline fun <R> scoped(block: (MutableList<OnnxTensor>) -> R): R {
+        val l = ArrayList<OnnxTensor>()
+        try { return block(l) } finally { l.forEach { runCatching { it.close() } } }
+    }
+
     private fun i64(a: LongArray, shape: LongArray): OnnxTensor =
         OnnxTensor.createTensor(env, java.nio.LongBuffer.wrap(a), shape)
 
@@ -400,35 +412,39 @@ class TtsEngine(private val assetsDir: File, private val modelDir: File) {
         for (i in textSeqArr.indices) catArr[refSeqLenSafe + i] = textSeqArr[i]
         for (i in ref.prompt.indices) catArr[refSeqLenSafe + textSeqLen + i] = ref.prompt[i]
 
-        val encOuts = encoderSess!!.run(mapOf(
-            "ref_seq" to i64(refSeqArr.map { it.toLong() }.toLongArray(), longArrayOf(1, refSeqLenSafe.toLong())),
-            "text_seq" to i64(textSeqArr.map { it.toLong() }.toLongArray(), longArrayOf(1, textSeqLen.toLong())),
-            "ref_bert" to f32(refBertArr, longArrayOf(1, refSeqLenSafe.toLong(), 1024)),
-            "text_bert" to f32(textBertArr, longArrayOf(1, textSeqLen.toLong(), 1024)),
-            "prompts" to i64(ref.prompt.map { it.toLong() }.toLongArray(), longArrayOf(1, promptLen.toLong())),
-        ))
-        val xyPosRaw = encOuts[0].value
-        val attnMaskRaw = encOuts[1].value
-        val xyShape = asShape(xyPosRaw)          // [1, l, 512]
-        val maskShape = asShape(attnMaskRaw)     // 应为 [1,1,l,l]
+        // 中间结果全部以 OnnxTensor 原样串给下一个会话，不经过 Java 数组。
+        // tmp = 本次新建的输入张量；res = 仍被下游引用的会话输出，最后统一关闭。
+        val tmp = ArrayList<OnnxTensor>()
+        val res = ArrayList<OrtSession.Result>()
+        fun <T : OnnxTensor> keep(x: T): T { tmp.add(x); return x }
+        fun keepR(r: OrtSession.Result): OrtSession.Result { res.add(r); return r }
+        try {
+        val encOuts = keepR(encoderSess!!.run(mapOf(
+            "ref_seq" to keep(i64(refSeqArr.map { it.toLong() }.toLongArray(), longArrayOf(1, refSeqLenSafe.toLong()))),
+            "text_seq" to keep(i64(textSeqArr.map { it.toLong() }.toLongArray(), longArrayOf(1, textSeqLen.toLong()))),
+            "ref_bert" to keep(f32(refBertArr, longArrayOf(1, refSeqLenSafe.toLong(), 1024))),
+            "text_bert" to keep(f32(textBertArr, longArrayOf(1, textSeqLen.toLong(), 1024))),
+            "prompts" to keep(i64(ref.prompt.map { it.toLong() }.toLongArray(), longArrayOf(1, promptLen.toLong()))),
+        )))
+        val xyPos = out(encOuts, 0)
+        val attnMask = out(encOuts, 1)
+        val xyShape = xyPos.info.shape            // [1, l, 512]
+        val maskShape = attnMask.info.shape       // 应为 [1,1,l,l]
         val l = xyShape[1].toInt()
-        L.i("$TAG encoder> xyPos ${xyPosRaw?.javaClass?.simpleName} shape=${xyShape.toList()} " +
-            "attnMask ${attnMaskRaw?.javaClass?.simpleName} shape=${maskShape.toList()} l=$l")
+        L.i("$TAG encoder> xyPos ${xyPos.info.type} shape=${xyShape.toList()} " +
+            "attnMask ${attnMask.info.type} shape=${maskShape.toList()} l=$l")
         t.encoderMs = System.currentTimeMillis() - t0
 
         // ---------- 4. prefill ----------
         // 与 PC 参考一致：encoder 的 xy_pos / attn_mask **原样**喂给 prefill
-        // （attn_mask 是 bool 张量，必须保留类型，不能转 float）
+        // （attn_mask 是 bool 张量，原样传就保留了类型）
         t0 = System.currentTimeMillis()
-        val preOuts = prefillSess!!.run(mapOf(
-            "xy_pos" to toTensor(xyPosRaw),
-            "attn_mask" to toTensor(attnMaskRaw),
+        // kvRes 持有当前 k_cache / v_cache（输出 1、2），下一步直接当输入，用完再关。
+        var kvRes: OrtSession.Result = prefillSess!!.run(mapOf(
+            "xy_pos" to xyPos,
+            "attn_mask" to attnMask,
         ))
-        var logits = asF(preOuts[0].value)
-        var kc = asF(preOuts[1].value)
-        var vc = asF(preOuts[2].value)
-        var kShape = asShape(preOuts[1].value)
-        var vShape = asShape(preOuts[2].value)
+        var logits = flattenF(out(kvRes, 0))
         t.prefillMs = System.currentTimeMillis() - t0
 
         // ---------- 5. AR 循环 ----------
@@ -441,8 +457,12 @@ class TtsEngine(private val assetsDir: File, private val modelDir: File) {
         // 而 i 走到 steps-1 时正好越界（真机实测 IndexOutOfBounds）。
         val semList = ArrayList<Int>(512)
         var stopped = false
+        // token / pos_idx 每步复用同一块缓冲，只改值
+        val tokBuf = LongArray(1)
+        val posBuf = LongArray(1)
 
         t0 = System.currentTimeMillis()
+        try {
         for (idx in 1 until 1500) {
             // 官方 infer_panel_naive：`lg_use = lg[:, :-1] if idx <= min_steps else lg`
             // —— 前 minSteps 步**禁用** EOS（等价于把 EOS 的 logit 压成 -inf）。
@@ -465,24 +485,28 @@ class TtsEngine(private val assetsDir: File, private val modelDir: File) {
             onStep?.invoke(idx)
 
             // step_embed: token + pos_idx -> xy_pos [1,1,512]
-            val posIdx = (yLen + idx - 1).toLong()
-            val seOuts = stepSess!!.run(mapOf(
-                "token" to i64(longArrayOf(sampled.toLong()), longArrayOf(1, 1)),
-                "pos_idx" to i64(longArrayOf(posIdx), longArrayOf()),
-            ))
-            val seArr = asF(seOuts[0].value)
-
-            // decode: xy_pos + kv -> logits + kv
-            val decOuts = decodeSess!!.run(mapOf(
-                "xy_pos" to f32(seArr, longArrayOf(1, 1, 512)),
-                "k_cache" to f32(kc, kShape),
-                "v_cache" to f32(vc, vShape),
-            ))
-            logits = asF(decOuts[0].value)
-            kc = asF(decOuts[1].value)
-            vc = asF(decOuts[2].value)
-            kShape = asShape(decOuts[1].value)
-            vShape = asShape(decOuts[2].value)
+            tokBuf[0] = sampled.toLong()
+            posBuf[0] = (yLen + idx - 1).toLong()
+            val tokT = i64(tokBuf, longArrayOf(1, 1))
+            val posT = i64(posBuf, longArrayOf())
+            try {
+                stepSess!!.run(mapOf("token" to tokT, "pos_idx" to posT)).use { seOuts ->
+                    // decode: xy_pos + kv -> logits + kv（三个输入都是上游输出，零拷贝）
+                    val decOuts = decodeSess!!.run(mapOf(
+                        "xy_pos" to out(seOuts, 0),
+                        "k_cache" to out(kvRes, 1),
+                        "v_cache" to out(kvRes, 2),
+                    ))
+                    kvRes.close()
+                    kvRes = decOuts
+                    logits = flattenF(out(decOuts, 0))
+                }
+            } finally {
+                tokT.close(); posT.close()
+            }
+        }
+        } finally {
+            kvRes.close()
         }
         t.arMs = System.currentTimeMillis() - t0
         var steps = semList.size
@@ -516,19 +540,21 @@ class TtsEngine(private val assetsDir: File, private val modelDir: File) {
         val noiseRng = if (noiseSeed != null) Random(noiseSeed) else Random()
         val noise = FloatArray(192 * steps * 2)
         for (i in noise.indices) noise[i] = (gauss(noiseRng) * 0.5).toFloat()
-        val vitsOuts = vitsSess!!.run(mapOf(
-            "codes" to i64(sem.map { it.toLong() }.toLongArray(), longArrayOf(1, 1, steps.toLong())),
-            "text_seq" to i64(textSeqArr.map { it.toLong() }.toLongArray(), longArrayOf(1, textSeqLen.toLong())),
-            "refer" to f32(ref.refer, longArrayOf(1, 1025, (ref.refer.size / 1025).toLong())),
-            "sv_emb" to f32(ref.sv, longArrayOf(1, ref.sv.size.toLong())),
-            "noise" to f32(noise, longArrayOf(1, 192, (steps * 2).toLong())),
-        ))
-        val audio = asF(vitsOuts[0].value)
+        val audio = vitsSess!!.run(mapOf(
+            "codes" to keep(i64(sem.map { it.toLong() }.toLongArray(), longArrayOf(1, 1, steps.toLong()))),
+            "text_seq" to keep(i64(textSeqArr.map { it.toLong() }.toLongArray(), longArrayOf(1, textSeqLen.toLong()))),
+            "refer" to keep(f32(ref.refer, longArrayOf(1, 1025, (ref.refer.size / 1025).toLong()))),
+            "sv_emb" to keep(f32(ref.sv, longArrayOf(1, ref.sv.size.toLong()))),
+            "noise" to keep(f32(noise, longArrayOf(1, 192, (steps * 2).toLong()))),
+        )).use { flattenF(out(it, 0)) }
         t.vitsMs = System.currentTimeMillis() - t0
         t.totalMs = System.currentTimeMillis() - tAll
 
-        encOuts.close(); preOuts.close(); vitsOuts.close()
         return audio to t
+        } finally {
+            res.forEach { runCatching { it.close() } }
+            tmp.forEach { runCatching { it.close() } }
+        }
     }
 
     // ------------------------------------------------------------------ BERT
@@ -542,15 +568,16 @@ class TtsEngine(private val assetsDir: File, private val modelDir: File) {
         val mask = IntArray(ids.size) { 1 }
         val tt = IntArray(ids.size)
         return try {
-            val outs = bertSess!!.run(mapOf(
-                "input_ids" to i64(ids.map { it.toLong() }.toLongArray(), longArrayOf(1, ids.size.toLong())),
-                "attention_mask" to i64(mask.map { it.toLong() }.toLongArray(), longArrayOf(1, mask.size.toLong())),
-                "token_type_ids" to i64(tt.map { it.toLong() }.toLongArray(), longArrayOf(1, tt.size.toLong())),
-                "word2ph" to i32(word2ph, longArrayOf(word2ph.size.toLong())),
-            ))
-            val f = asF(outs[0].value)
-            outs.close()
-            f
+            scoped { tmp ->
+                val inputs = mapOf(
+                    "input_ids" to i64(ids.map { it.toLong() }.toLongArray(), longArrayOf(1, ids.size.toLong())),
+                    "attention_mask" to i64(mask.map { it.toLong() }.toLongArray(), longArrayOf(1, mask.size.toLong())),
+                    "token_type_ids" to i64(tt.map { it.toLong() }.toLongArray(), longArrayOf(1, tt.size.toLong())),
+                    "word2ph" to i32(word2ph, longArrayOf(word2ph.size.toLong())),
+                )
+                tmp.addAll(inputs.values)
+                bertSess!!.run(inputs).use { outs -> flattenF(out(outs, 0)) }
+            }
         } catch (e: Exception) {
             // 不再静默降级：全零 BERT 会让音质明显变差且与 PC 基准对不上，
             // 却没有任何报错线索。这里直接抛出，让上层看到真实原因。
