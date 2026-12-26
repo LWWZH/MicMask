@@ -15,6 +15,8 @@ interface TtsBackend {
     /** 每段最多可读字符数，交给 [TtsText.split] */
     val maxSegmentUnits: Int
     val loaded: Boolean
+    /** 能读英文 / 原样数字（Ming、远程）；false 时编排层先做中文数字规范化并只保留含汉字的段（GSV 端侧 G2P 只认中文） */
+    val latinOk: Boolean get() = false
 
     /** 加载模型，返回给日志看的说明；失败时 [loaded] 仍为 false */
     fun load(threads: Int): String

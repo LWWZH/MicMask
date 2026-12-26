@@ -156,7 +156,32 @@ object TtsText {
     private const val COMMA = "，,、：:"
 
     private fun speakable(c: Char) = c.isLetterOrDigit()
-    fun units(s: String): Int = s.count(::speakable)
+    private fun latin(c: Char) = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '\''
+
+    /** 切成计数单位：一个拉丁词（字母数字连写）算一个记号、权重 2（读起来约等于两个汉字）；其余可读字符各一个、权重 1；标点空白权重 0 */
+    private fun tokens(s: String): List<Pair<String, Int>> {
+        val out = ArrayList<Pair<String, Int>>()
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (latin(c) && c != '\'') {
+                var j = i + 1
+                while (j < s.length && latin(s[j])) j++
+                out += s.substring(i, j) to 2; i = j
+            } else { out += c.toString() to (if (speakable(c)) 1 else 0); i++ }
+        }
+        return out
+    }
+
+    /** 可读长度（汉字 1，拉丁词 2） */
+    fun units(s: String): Int = tokens(s).sumOf { it.second }
+
+    /** 汉字占可读字符一半以上（含）：按中文处理（数字读成汉字） */
+    fun mostlyChinese(s: String): Boolean {
+        val cjk = s.count { it in '\u4e00'..'\u9fff' }
+        val words = tokens(s).count { it.second == 2 }
+        return cjk > 0 && cjk >= words * 2
+    }
 
     /**
      * 切成若干段。
@@ -241,9 +266,9 @@ object TtsText {
         if (units(s) <= max) return listOf(s)
         val out = ArrayList<String>()
         val cur = StringBuilder(); var n = 0
-        for (c in s) {
-            if (speakable(c) && n == max) { out.add(cur.toString()); cur.clear(); n = 0 }
-            cur.append(c); if (speakable(c)) n++
+        for ((t, w) in tokens(s)) {
+            if (w > 0 && n > 0 && n + w > max) { out.add(cur.toString()); cur.clear(); n = 0 }
+            cur.append(t); n += w
         }
         if (cur.isNotEmpty()) out.add(cur.toString())
         return out

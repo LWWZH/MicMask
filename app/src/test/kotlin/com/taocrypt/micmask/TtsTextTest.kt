@@ -73,4 +73,20 @@ class TtsTextTest {
         val out = TtsText.split("啊".repeat(120), maxUnits = 50)
         assertEquals(listOf(50, 50, 20), out.map { TtsText.units(it.text) })
     }
+
+    @Test fun latinWordsCountAsTwoAndNeverSplitMidWord() {
+        assertEquals(4, TtsText.units("hello world"))
+        assertEquals(5, TtsText.units("你好 world 啊"))
+        val en = (1..60).joinToString(" ") { "word$it" }
+        val out = TtsText.split(en, maxUnits = 40)
+        out.forEach { seg -> assertTrue(seg.text, TtsText.units(seg.text) <= 40) }
+        // 每段的词都是完整的
+        assertEquals(en.split(" "), out.flatMap { it.text.trim().split(" ") })
+    }
+
+    @Test fun mostlyChinese() {
+        assertTrue(TtsText.mostlyChinese("我今年25岁"))
+        assertTrue(!TtsText.mostlyChinese("The year 2026 is here"))
+        assertTrue(TtsText.mostlyChinese("你好 world"))
+    }
 }

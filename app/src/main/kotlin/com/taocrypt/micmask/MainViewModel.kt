@@ -33,6 +33,17 @@ data class TtsUi(
     /** Ming-3.0-tts 离线模型（实验）是否下齐、占用字节 */
     val mingReady: Boolean = false,
     val mingBytes: Long = 0L,
+    /** 合成后端：gsv / ming / remote（[TtsHub]） */
+    val backend: String = "gsv",
+    val remote: TtsRemoteConfig = TtsRemoteConfig(),
+    /** 本机 HTTP 接口：开关、端口、是否允许局域网、令牌 */
+    val httpOn: Boolean = false,
+    val httpPort: Int = TtsHttpServer.DEFAULT_PORT,
+    val httpLan: Boolean = false,
+    val httpToken: String = "",
+    /** 最近一次自测报告（给人看） */
+    val selfTest: String = "",
+    val selfTestRunning: Boolean = false,
 )
 
 data class FileVcUi(
@@ -512,10 +523,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
-    /** 当前文字转语音后端（按需加载）；以后加 Ming 时按用户选择切换 */
-    private var ttsBackend: TtsBackend? = null
-    /** 已合成片段缓存：锁定种子后只改一句时，其余段直接复用 */
-    private val ttsCache = TtsPcmCache()
     private var pendingSrc: Uri? = null
     private var pending16k: FloatArray? = null
         set(v) { field = v; _srcWave.value = v?.let { AudioIo.waveOf(it) } }
@@ -529,6 +536,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         calEpochCleanup()
+        // 文字转语音本机接口：上次开着就随 App 启动拉起
+        if (prefs.getBoolean("ttsHttpOn", false)) runCatching { TtsHttpServer.start(ctx) }.onFailure { L.w("TTS 接口启动失败：${it.message}") }
         // 外部数据目录存在但写不进（属主错乱）：每次启动记一行日志，提示只给一次
         Thread({ runCatching { ExtDirCheck.onAppStart(ctx)?.let { msg ->
             // 直接弹系统长 Toast（不走 state.toast：初始化期间别处整体 copy 状态可能把它覆盖掉，而提示只给一次）
@@ -692,7 +701,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             ttsTopK = prefs.getInt("ttsTopK", 15),
             ttsTopP = prefs.getFloat("ttsTopP", 1.0f),
             ttsRepetition = prefs.getFloat("ttsRepetition", 1.35f),
-            ts = TtsUi(seedLocked = prefs.getBoolean("ttsSeedLocked", false), seed = prefs.getLong("ttsSeed", -1L)),
+            ts = TtsUi(seedLocked = prefs.getBoolean("ttsSeedLocked", false), seed = prefs.getLong("ttsSeed", -1L),
+                backend = prefs.getString("ttsBackend", TtsHub.GSV) ?: TtsHub.GSV,
+                remote = TtsRemoteConfig.fromJson(prefs.getString("ttsRemote", null)),
+                httpOn = prefs.getBoolean("ttsHttpOn", false), httpPort = prefs.getInt("ttsHttpPort", TtsHttpServer.DEFAULT_PORT),
+                httpLan = prefs.getBoolean("ttsHttpLan", false), httpToken = prefs.getString("ttsHttpToken", "") ?: ""),
             qqAutoSend = prefs.getBoolean("qqAutoSend", false),
             // 默认外放：耳机通路已实测证伪（耳机麦收不到喇叭声）
             qqHeadsetMode = prefs.getBoolean("qqHeadsetMode", false),).let { __u -> __u.copy(fv = __u.fv.copy(fileSvcSel = prefs.getString(SvcModels.PREF_SEL, null),
@@ -5560,10 +5573,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteTtsModels() {
         val s = _state.value
         if (s.ttsBusy || s.dlId == "tts" || s.importing) { _state.value = s.copy(toast = tr("正在合成或下载，完成后再删")); return }
-        val e = ttsBackend; ttsBackend = null
-        ttsCache.clear()
+        TtsHub.cache.clear()
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { e?.close() }
+            TtsHub.release()
             val b = TtsAssetStore.deleteModels(ctx)
             L.i("UI 删除 TTS 模型 ${b / 1048576}MB")
             withContext(Dispatchers.Main) {
@@ -6333,6 +6345,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteMing() {
         if (_state.value.dlId == "ming") return
         viewModelScope.launch(Dispatchers.IO) {
+            TtsHub.release()
             val b = MingAssetStore.delete(ctx)
             L.i("UI 删除 Ming 模型 ${b / 1048576}MB")
             withContext(Dispatchers.Main) {
@@ -6346,6 +6359,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (emo !in RefFeatureStore.EMOTIONS) return
         L.i("TTS 情绪切换 -> $emo (${RefFeatureStore.LABELS[emo]})")
         _state.value = _state.value.copy(ttsEmotion = emo)
+        prefs.edit().putString("ttsEmotion", emo).apply()
+    }
+
+    // ---------------------------------------------------------------- TTS 后端 / 外部接口
+    fun setTtsBackend(id: String) {
+        if (id !in listOf(TtsHub.GSV, TtsHub.MING, TtsHub.REMOTE) || _state.value.ttsBusy) return
+        prefs.edit().putString("ttsBackend", id).apply()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(backend = id))
+        L.i("TTS 后端 -> $id")
+    }
+
+    fun setTtsRemote(c: TtsRemoteConfig) {
+        prefs.edit().putString("ttsRemote", c.toJson()).apply()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(remote = c))
+    }
+
+    /** 本机 HTTP 接口开关与参数；允许局域网时没令牌就自动生成一个 */
+    fun setTtsHttp(on: Boolean, port: Int = _state.value.ts.httpPort, lan: Boolean = _state.value.ts.httpLan) {
+        var token = _state.value.ts.httpToken
+        if (lan && token.isBlank()) token = java.util.UUID.randomUUID().toString().replace("-", "").take(24)
+        val p = port.coerceIn(1024, 65535)
+        prefs.edit().putBoolean("ttsHttpOn", on).putInt("ttsHttpPort", p).putBoolean("ttsHttpLan", lan).putString("ttsHttpToken", token).apply()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(httpOn = on, httpPort = p, httpLan = lan, httpToken = token))
+        TtsHttpServer.stop(ctx)
+        if (on) viewModelScope.launch { kotlinx.coroutines.delay(300); TtsHttpServer.start(ctx)
+            kotlinx.coroutines.delay(1200)
+            if (!TtsHttpServer.running) _state.value = _state.value.copy(toast = tr("接口没启动：{0}", TtsHttpServer.lastError.ifBlank { "?" })) }
+    }
+
+    fun resetTtsHttpToken() {
+        val t = java.util.UUID.randomUUID().toString().replace("-", "").take(24)
+        prefs.edit().putString("ttsHttpToken", t).apply()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(httpToken = t))
+        if (_state.value.ts.httpOn) setTtsHttp(true)
+    }
+
+    /** 一键自测：依次跑各后端 + 外部接口，报告写 <外部目录>/tts_selftest.json，音频在 output/selftest/ */
+    fun runTtsSelfTest() {
+        if (_state.value.ts.selfTestRunning || _state.value.ttsBusy) return
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(selfTestRunning = true, selfTest = tr("自测中…")))
+        viewModelScope.launch(Dispatchers.Default) {
+            val rep = runCatching {
+                TtsSelfTest.run(ctx, ttsOpts()) { line -> _state.value = _state.value.copy(ts = _state.value.ts.copy(selfTest = line)) }
+            }.getOrElse { L.e("TTS 自测失败", it); tr("自测失败：{0}", it.message) }
+            _state.value = _state.value.copy(ts = _state.value.ts.copy(selfTestRunning = false, selfTest = rep))
+        }
     }
 
     fun setTtsText(v: String) { _state.value = _state.value.copy(ttsText = v) }
@@ -6451,14 +6510,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = s.copy(error = tr("请先输入要合成的文本"))
             return
         }
-        if (s.ttsMissing.isNotEmpty()) {
+        val hubOpts = ttsOpts()
+        TtsHub.unavailable(ctx, hubOpts)?.takeIf { hubOpts.backend != TtsHub.GSV }?.let { _state.value = s.copy(error = it); return }
+        if (hubOpts.backend == TtsHub.GSV && s.ttsMissing.isNotEmpty()) {
             _state.value = s.copy(
                 error = tr("合成模型未就位，缺少：") + s.ttsMissing.joinToString("、") +
                     tr("\n放到 {0}", s.ttsDir)
             )
             return
         }
-        if (s.ttsRefsReady.isEmpty()) {
+        if (hubOpts.backend == TtsHub.GSV && s.ttsRefsReady.isEmpty()) {
             _state.value = s.copy(
                 error = tr("还没有参考特征。把 ref_*.refbin 放到 {0}/ref/ 后重试", s.ttsDir)
             )
@@ -6508,106 +6569,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val msPerStep: Double, val rms: Float, val log: String,
     )
 
-    /** 真正的合成流程（后台线程）：G2P -> BERT -> encoder -> AR -> vits */
+    /** 当前设置对应的合成选项（与系统 TTS / 本机接口读的是同一份主配置） */
+    private fun ttsOpts(): TtsHub.Opts {
+        val s = _state.value
+        return TtsHub.Opts(
+            backend = s.ts.backend, voice = s.ttsEmotion, seedLocked = s.ts.seedLocked, seed = s.ts.seed,
+            temperature = s.ttsTemperature, topK = s.ttsTopK, topP = s.ttsTopP, repetition = s.ttsRepetition,
+            remote = s.ts.remote,
+        )
+    }
+
+    /** 真正的合成流程（后台线程），编排在 [TtsHub] */
     private fun runSynthesis(text: String, emo: String): Pair<File, SynthInfo> {
         val t0 = System.currentTimeMillis()
         val sb = StringBuilder()
-
-        // 后端按需加载（615 MB 模型，不想拖慢启动）
-        var be = ttsBackend
-        if (be == null || !be.loaded) {
-            runCatching { be?.close() }
-            val dir = TtsAssetStore.dir(ctx)
-            val nb = GsvBackend(dir) { v ->
-                RefFeatureStore.load(ctx, v)?.let { it.feat to (RefFeatureStore.REF_TEXTS[v] ?: "") }
-            }
-            val info = nb.load(threads = 4)
-            sb.append(tr("引擎加载：")).append(info).append('\n')
-            L.i("TtsBackend ${nb.id} $info")
-            if (!nb.loaded) {
-                nb.close()
-                error(tr("TTS 引擎加载失败：{0}", info))
-            }
-            ttsBackend = nb
-            be = nb
-        }
-        _state.value = _state.value.copy(ttsStage = tr("读取参考特征…"), ttsProgress = 0.1f)
-        // 先读一次，缺 refbin 时在合成前就报清楚
-        RefFeatureStore.load(ctx, emo) ?: error(tr("读取参考特征失败：ref_{0}.refbin", emo))
-
-        // 数字规范化 + 切句：长文本分段合成，段间插停顿
-        val segs = TtsText.split(TtsText.normalize(text), maxUnits = be!!.maxSegmentUnits)
-            .filter { seg -> seg.text.any { it in '\u4e00'..'\u9fff' } }
-        if (segs.isEmpty()) {
-            error(tr("文本里没有可读的汉字。端侧 G2P 只支持中文，英文和 emoji 会被丢掉 —— 请改成中文再合成。"))
-        }
-        val n = segs.size
-        val st0 = _state.value
-        val baseSeed = TtsSeed.base(st0.ts.seedLocked, st0.ts.seed)
-        sb.append(tr("分 {0} 段合成\n", n)).append(tr("种子 {0}\n", baseSeed))
-        L.i("tts> 分 $n 段，种子 $baseSeed：" + segs.joinToString(" | ") { it.text })
-
-        val sr = be.sampleRate
-        val pieces = ArrayList<FloatArray>(n * 2)
-        val stageMs = LinkedHashMap<String, Long>()
-        var steps = 0
-        var hits = 0
-        val tAr = System.currentTimeMillis()
-        for ((k, seg) in segs.withIndex()) {
-            val segTag = if (n > 1) tr("第 {0}/{1} 段，", k + 1, n) else ""
-            val p0 = 0.3f + 0.65f * k / n
-            val span = 0.65f / n
-            val req = TtsRequest(
-                text = seg.text, voice = emo, seed = TtsSeed.forSegment(baseSeed, k),
-                temperature = st0.ttsTemperature, topK = st0.ttsTopK,
-                topP = st0.ttsTopP, repetition = st0.ttsRepetition,
-            )
-            val key = req.cacheKey(be.id)
-            val cached = ttsCache.get(key)
-            if (cached != null) {
-                hits++
-                pieces.add(cached)
-                if (n > 1) sb.append(tr("段 {0}：复用缓存\n", k + 1))
-            } else {
-                _state.value = _state.value.copy(ttsStage = tr("推理中（{0}AR 循环）…", segTag), ttsProgress = p0)
-                // ⚠️ onStep 必须传：AR 循环在真机上要跑几十秒到两分钟，
-                // 不回调的话进度条会一直停在一个值上，用户看到的就是「点下去没反应」，
-                // 很容易被当成「卡死 / 合成失败 / 闪退」。
-                val r = be.synthesize(req) { step ->
-                    // AR 长度未知，用「已跑步数」做渐进式进度（本段最多推进到 90%）
-                    val p = p0 + span * (0.9f * (1f - kotlin.math.exp(-step / 60f)))
-                    // 每 10 步打一条日志：UI 看不到进度条时，靠 logcat 也能确认「活着在跑」
-                    if (step % 10 == 0) {
-                        L.i("tts> 段 %d/%d AR 第 %d 步，已用 %.1f 秒".format(
-                            k + 1, n, step, (System.currentTimeMillis() - tAr) / 1000f))
-                    }
-                    _state.value = _state.value.copy(
-                        ttsStage = tr("推理中（{0}AR 第 %d 步，%.0f 秒）…", segTag).format(
-                            step, (System.currentTimeMillis() - tAr) / 1000f),
-                        ttsProgress = p,
-                        ttsArSteps = steps + step,
-                    )
-                }
-                ttsCache.put(key, r.audio)
-                pieces.add(r.audio)
-                for ((name, ms) in r.stageMs) stageMs[name] = (stageMs[name] ?: 0L) + ms
-                steps += r.steps
-                if (n > 1) sb.append(tr("段 {0}：{1} 步，{2} ms\n", k + 1, r.steps, r.totalMs))
-            }
-            if (seg.pauseAfterMs > 0) pieces.add(FloatArray(sr * seg.pauseAfterMs / 1000))
-        }
-        val audio = FloatArray(pieces.sumOf { it.size })
-        run { var o = 0; for (p in pieces) { System.arraycopy(p, 0, audio, o, p.size); o += p.size } }
-        val arMs = stageMs["AR"] ?: 0L
-        val msPerStep = if (steps == 0) 0.0 else arMs.toDouble() / steps
-        _state.value = _state.value.copy(ts = _state.value.ts.copy(lastSeed = baseSeed, lastCacheHits = hits))
-
-        for ((name, ms) in stageMs) {
-            if (name == "AR") sb.append(tr("AR %d 步 %.1f ms/帧 共 %d ms\n").format(steps, msPerStep, ms))
-            else sb.append("%s %d ms\n".format(name, ms))
-        }
-        if (hits > 0) sb.append(tr("复用缓存 {0} 段\n", hits))
-        sb.append(tr("合计 %d ms\n").format(System.currentTimeMillis() - tAr))
+        val r = TtsHub.synthesize(ctx, text, ttsOpts().copy(voice = emo), progress = { stage, p, steps ->
+            _state.value = _state.value.copy(ttsStage = stage, ttsProgress = p, ttsArSteps = steps)
+        })
+        sb.append(r.log)
+        val audio = r.audio; val sr = r.sampleRate; val steps = r.steps
+        val msPerStep = if (steps == 0) 0.0 else (r.stageMs["AR"] ?: 0L).toDouble() / steps
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(lastSeed = r.baseSeed, lastCacheHits = r.cacheHits))
 
         // 归一化防削波，再落盘
         var peak = 0f
@@ -6629,7 +6611,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // saveLocalWav 内部还会再做一次归一化（preprocess16k），
         // 这里传 normalize=false 自己控制增益，否则二次缩放会掩盖真实 rms。
         val f = AudioIo.saveLocalWav(
-            ctx, audio, sr, "tts", "tts_${emo}_$stamp",
+            ctx, audio, sr, "tts", "tts_${if (r.backend == TtsHub.GSV) emo else r.backend.substringBefore(':')}_$stamp",
             normalize = false,
         )
         sb.append(tr("输出 ")).append(f.absolutePath).append('\n')

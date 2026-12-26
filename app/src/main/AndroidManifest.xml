@@ -219,6 +219,22 @@
             android:name=".LiveService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback|microphone" />
+        <!-- 文字转语音：系统 TTS 引擎（设置里选 MicMask 后别的 App 可调用） -->
+        <service
+            android:name=".MicMaskTtsService"
+            android:exported="true"
+            android:label="MicMask">
+            <intent-filter>
+                <action android:name="android.intent.action.TTS_SERVICE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data android:name="android.speech.tts" android:resource="@xml/tts_engine" />
+        </service>
+        <!-- 文字转语音本机 HTTP 接口（默认关，TTS 页开启） -->
+        <service
+            android:name=".TtsHttpServer"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- 传音：局域网音频收发（App 进程里做网络），用户在「传音」页开启才启动 -->
         <service
             android:name=".link.LinkService"

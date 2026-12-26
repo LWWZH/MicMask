@@ -1,0 +1,160 @@
+package com.taocrypt.micmask
+
+import android.content.Context
+
+/**
+ * 进程内唯一的 TTS 编排：后端选择与按需加载、规范化、切句、停顿、种子、短句缓存。
+ * TTS 页（MainViewModel）、系统 TTS 引擎（MicMaskTtsService）和本机 HTTP 接口（TtsHttpServer）共用，同一时间只跑一个合成。
+ *
+ * 后端 id：gsv（端侧 GPT-SoVITS）、ming（端侧 Ming-3.0-tts，实验）、remote（用户自己的服务）。
+ * 选项从主配置读（[Opts.fromPrefs]），与 TTS 页的设置是同一份。
+ */
+object TtsHub {
+    const val GSV = "gsv"
+    const val MING = "ming"
+    const val REMOTE = "remote"
+
+    data class Opts(
+        val backend: String = GSV,
+        /** GSV：语气 key；其它后端忽略 */
+        val voice: String = "calm",
+        val seedLocked: Boolean = false,
+        val seed: Long = -1L,
+        val temperature: Float = 1.0f,
+        val topK: Int = 15,
+        val topP: Float = 1.0f,
+        val repetition: Float = 1.35f,
+        val remote: TtsRemoteConfig = TtsRemoteConfig(),
+    ) {
+        companion object {
+            fun fromPrefs(ctx: Context): Opts {
+                val p = Prefs.main(ctx)
+                return Opts(
+                    backend = p.getString("ttsBackend", GSV) ?: GSV,
+                    voice = p.getString("ttsEmotion", "calm") ?: "calm",
+                    seedLocked = p.getBoolean("ttsSeedLocked", false), seed = p.getLong("ttsSeed", -1L),
+                    temperature = p.getFloat("ttsTemperature", 1.0f), topK = p.getInt("ttsTopK", 15),
+                    topP = p.getFloat("ttsTopP", 1.0f), repetition = p.getFloat("ttsRepetition", 1.35f),
+                    remote = TtsRemoteConfig.fromJson(p.getString("ttsRemote", null)),
+                )
+            }
+        }
+    }
+
+    class Result(
+        val audio: FloatArray, val sampleRate: Int, val backend: String, val baseSeed: Long,
+        val segments: Int, val cacheHits: Int, val steps: Int,
+        val stageMs: LinkedHashMap<String, Long>, val synthMs: Long, val log: String,
+    )
+
+    /** [stage] 给人看的阶段；[progress] 0..1；[steps] 累计 AR 步 / 帧 */
+    fun interface Progress { fun on(stage: String, progress: Float, steps: Int) }
+
+    private val lock = Any()
+    private var backend: TtsBackend? = null
+    private var backendKey = ""
+    val cache = TtsPcmCache()
+
+    @Volatile var busy = false; private set
+
+    private fun keyOf(o: Opts) = when (o.backend) { REMOTE -> REMOTE + o.remote.toJson(); else -> o.backend }
+
+    private fun create(ctx: Context, o: Opts): TtsBackend = when (o.backend) {
+        MING -> MingBackend(ctx)
+        REMOTE -> RemoteBackend(o.remote)
+        else -> GsvBackend(TtsAssetStore.dir(ctx)) { v -> RefFeatureStore.load(ctx, v)?.let { it.feat to (RefFeatureStore.REF_TEXTS[v] ?: "") } }
+    }
+
+    /** 后端能不能用（不加载），不能用时返回给人看的原因 */
+    fun unavailable(ctx: Context, o: Opts): String? = when (o.backend) {
+        MING -> if (MingAssetStore.ready(ctx)) null else tr("Ming 离线模型还没下载")
+        REMOTE -> if (o.remote.usable) null else tr("远程合成还没填服务地址")
+        else -> when {
+            !TtsAssetStore.status(ctx).ready -> tr("合成模型未就绪")
+            TtsAssetStore.refsReady(ctx).isEmpty() -> tr("还没有参考特征")
+            else -> null
+        }
+    }
+
+    /** 释放模型（切后端、删模型、内存紧张时） */
+    fun release() = synchronized(lock) { runCatching { backend?.close() }; backend = null; backendKey = "" }
+
+    fun synthesize(ctx: Context, text: String, o: Opts, progress: Progress? = null, threads: Int = 4): Result = synchronized(lock) {
+        busy = true
+        try { run(ctx, text, o, progress, threads) } finally { busy = false }
+    }
+
+    private fun run(ctx: Context, text: String, o: Opts, progress: Progress?, threads: Int): Result {
+        val sb = StringBuilder()
+        unavailable(ctx, o)?.let { error(it) }
+        val key = keyOf(o)
+        var be = backend
+        if (be == null || !be.loaded || backendKey != key) {
+            runCatching { be?.close() }; backend = null
+            progress?.on(tr("加载引擎…"), 0.02f, 0)
+            val nb = create(ctx, o)
+            val info = nb.load(threads)
+            sb.append(tr("引擎加载：")).append(info).append('\n')
+            L.i("TtsBackend ${nb.id} $info")
+            if (!nb.loaded) { nb.close(); error(tr("TTS 引擎加载失败：{0}", info)) }
+            backend = nb; backendKey = key; be = nb
+        }
+        if (o.backend == GSV) {
+            progress?.on(tr("读取参考特征…"), 0.1f, 0)
+            RefFeatureStore.load(ctx, o.voice) ?: error(tr("读取参考特征失败：ref_{0}.refbin", o.voice))
+        }
+        val norm = if (be.latinOk && !TtsText.mostlyChinese(text)) text else TtsText.normalize(text)
+        val segs = TtsText.split(norm, maxUnits = be.maxSegmentUnits)
+            .filter { seg -> if (be.latinOk) seg.text.any { it.isLetterOrDigit() } else seg.text.any { it in '\u4e00'..'\u9fff' } }
+        if (segs.isEmpty()) {
+            error(if (be.latinOk) tr("文本里没有可读的内容")
+                  else tr("文本里没有可读的汉字。端侧 G2P 只支持中文，英文和 emoji 会被丢掉 —— 请改成中文再合成。"))
+        }
+        val n = segs.size
+        val baseSeed = TtsSeed.base(o.seedLocked, o.seed)
+        sb.append(tr("后端 {0}，分 {1} 段，种子 {2}\n", be.id.substringBefore(':', be.id), n, baseSeed))
+        L.i("tts> ${be.id} 分 $n 段，种子 $baseSeed：" + segs.joinToString(" | ") { it.text })
+
+        val sr = be.sampleRate
+        val pieces = ArrayList<FloatArray>(n * 2)
+        val stageMs = LinkedHashMap<String, Long>()
+        var steps = 0; var hits = 0
+        val tAr = System.currentTimeMillis()
+        for ((k, seg) in segs.withIndex()) {
+            val segTag = if (n > 1) tr("第 {0}/{1} 段，", k + 1, n) else ""
+            val p0 = 0.3f + 0.65f * k / n; val span = 0.65f / n
+            val req = TtsRequest(seg.text, if (o.backend == GSV) o.voice else "-", TtsSeed.forSegment(baseSeed, k),
+                o.temperature, o.topK, o.topP, o.repetition)
+            val ck = req.cacheKey(be.id)
+            val cached = cache.get(ck)
+            if (cached != null) {
+                hits++; pieces.add(cached)
+                if (n > 1) sb.append(tr("段 {0}：复用缓存\n", k + 1))
+            } else {
+                progress?.on(tr("推理中（{0}…）", segTag.trimEnd('，')), p0, steps)
+                val r = be.synthesize(req) { step ->
+                    val p = p0 + span * (0.9f * (1f - kotlin.math.exp(-step / 60f)))
+                    if (step % 10 == 0) L.i("tts> 段 %d/%d 第 %d 步，已用 %.1f 秒".format(k + 1, n, step, (System.currentTimeMillis() - tAr) / 1000f))
+                    progress?.on(tr("推理中（{0}第 %d 步，%.0f 秒）…", segTag).format(step, (System.currentTimeMillis() - tAr) / 1000f), p, steps + step)
+                }
+                cache.put(ck, r.audio); pieces.add(r.audio)
+                for ((name, ms) in r.stageMs) stageMs[name] = (stageMs[name] ?: 0L) + ms
+                steps += r.steps
+                if (n > 1) sb.append(tr("段 {0}：{1} 步，{2} ms\n", k + 1, r.steps, r.totalMs))
+            }
+            if (seg.pauseAfterMs > 0 && k < n - 1) pieces.add(FloatArray(sr * seg.pauseAfterMs / 1000))
+        }
+        val audio = FloatArray(pieces.sumOf { it.size })
+        run { var off = 0; for (p in pieces) { System.arraycopy(p, 0, audio, off, p.size); off += p.size } }
+        val synthMs = System.currentTimeMillis() - tAr
+        val arMs = stageMs["AR"] ?: 0L
+        for ((name, ms) in stageMs) {
+            if (name == "AR" && steps > 0) sb.append(tr("AR %d 步 %.1f ms/帧 共 %d ms\n").format(steps, arMs.toDouble() / steps, ms))
+            else sb.append("%s %d ms\n".format(name, ms))
+        }
+        if (hits > 0) sb.append(tr("复用缓存 {0} 段\n", hits))
+        val sec = audio.size.toDouble() / sr
+        sb.append(tr("合计 %d ms，音频 %.2f 秒，RTF %.2f\n").format(synthMs, sec, if (sec > 0) synthMs / 1000.0 / sec else 0.0))
+        return Result(audio, sr, be.id, baseSeed, n, hits, steps, stageMs, synthMs, sb.toString())
+    }
+}

@@ -148,9 +148,36 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 24.dp)) {
         com.taocrypt.micmask.ui2.chrome.ChromeTopSpacer()
+        // ---- 后端 ----
+        SmallTitle(tr("合成引擎"))
+        Card(Modifier.fillMaxWidth().padding(Pad2)) {
+            Column(Modifier.padding(vertical = 12.dp)) {
+                val primary = MiuixTheme.colorScheme.primary
+                val opts = listOf(com.taocrypt.micmask.TtsHub.GSV to tr("GPT-SoVITS"), com.taocrypt.micmask.TtsHub.MING to tr("Ming（实验）"), com.taocrypt.micmask.TtsHub.REMOTE to tr("远程服务"))
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(14.dp))
+                    .background(MiuixTheme.colorScheme.secondaryContainer).padding(3.dp)) {
+                    opts.forEach { (id, label) ->
+                        val sel = st.ts.backend == id
+                        val bg by androidx.compose.animation.animateColorAsState(if (sel) primary else Color.Transparent, label = "be")
+                        Box(Modifier.weight(1f).height(38.dp).clip(RoundedCornerShape(11.dp)).background(bg)
+                            .clickable(enabled = !sel && !st.ttsBusy) { vm.setTtsBackend(id) }, contentAlignment = Alignment.Center) {
+                            Text(label, fontSize = 14.sp, maxLines = 1, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (sel) MiuixTheme.colorScheme.onPrimary else MiuixTheme.colorScheme.onSecondaryContainer)
+                        }
+                    }
+                }
+                Text(when (st.ts.backend) {
+                    com.taocrypt.micmask.TtsHub.MING -> if (st.ts.mingReady) tr("端侧 Ming-3.0-tts-0.5B，中英文，44.1 kHz；内置一个音色，首次加载需要十几秒") else tr("先在下方「Ming 离线模型」下载模型（约 1.04 GB）")
+                    com.taocrypt.micmask.TtsHub.REMOTE -> tr("调用你自己的合成服务（电脑上的 GPT-SoVITS api_v2，或 OpenAI 兼容接口），需要网络")
+                    else -> tr("端侧 GPT-SoVITS v2ProPlus，只读中文，四种语气")
+                }, Modifier.padding(horizontal = 16.dp).padding(top = 8.dp), fontSize = 12.sp, color = Dim)
+            }
+        }
+        if (st.ts.backend == com.taocrypt.micmask.TtsHub.REMOTE) RemoteConfigCard(st, vm)
+
         // ---- 模型状态 ----
         val dl = st.dlId == "tts"
-        if (!st.ttsReady || dl) {
+        if (st.ts.backend == com.taocrypt.micmask.TtsHub.GSV && (!st.ttsReady || dl)) {
             SmallTitle(tr("模型"))
             Card(Modifier.fillMaxWidth().padding(Pad2)) {
                 Column(Modifier.padding(16.dp)) {
@@ -194,7 +221,7 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
                         }
                     })
                 Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("仅支持中文；数字会读成汉字，英文会被忽略"), Modifier.weight(1f), fontSize = 12.sp, color = Dim)
+                    Text(if (st.ts.backend == com.taocrypt.micmask.TtsHub.GSV) tr("仅支持中文；数字会读成汉字，英文会被忽略") else tr("中英文都可以；中文里的数字会读成汉字"), Modifier.weight(1f), fontSize = 12.sp, color = Dim)
                     if (st.ttsText.isNotEmpty()) Text(tr("清空"), Modifier.clip(RoundedCornerShape(10.dp)).clickable { vm.setTtsText("") }
                         .padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 12.sp, color = MiuixTheme.colorScheme.primary)
                     Text(tr("{0} 字", st.ttsText.count { !it.isWhitespace() }), Modifier.padding(start = 8.dp), fontSize = 12.sp, color = Dim)
@@ -203,8 +230,8 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
         }
 
         // ---- 语气 / 语速 ----
-        SmallTitle(tr("语气"))
-        Card(Modifier.fillMaxWidth().padding(Pad2)) {
+        if (st.ts.backend == com.taocrypt.micmask.TtsHub.GSV) SmallTitle(tr("语气"))
+        if (st.ts.backend == com.taocrypt.micmask.TtsHub.GSV) Card(Modifier.fillMaxWidth().padding(Pad2)) {
             Column(Modifier.padding(vertical = 12.dp)) {
                 val emos = RefFeatureStore.EMOTIONS
                 // 分段选择：等宽四格，不截断；缺参考音频的格子变灰不可选
@@ -347,6 +374,9 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
             }
         }
 
+        // ---- 外部接口 ----
+        ExternalApiCard(st, vm)
+
         // ---- 模型管理 ----
         val delBytes = remember(st.ttsModelItems, st.ttsReady) { vm.ttsModelBytes() }
         if (delBytes > 0 && !dl) {
@@ -364,6 +394,69 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
                 TextButton(tr("删除"), onClick = { clip.stop(); vm.deleteTtsModels(); delOpen = false }, modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.textButtonColorsPrimary())
             }
+        }
+    }
+}
+
+@Composable
+private fun RemoteConfigCard(st: UiState, vm: MainViewModel) {
+    val c = st.ts.remote
+    var url by remember(c.baseUrl) { mutableStateOf(c.baseUrl) }
+    var key by remember(c.apiKey) { mutableStateOf(c.apiKey) }
+    var ref by remember(c.refAudioPath) { mutableStateOf(c.refAudioPath) }
+    var prompt by remember(c.promptText) { mutableStateOf(c.promptText) }
+    var model by remember(c.model) { mutableStateOf(c.model) }
+    var voice by remember(c.voice) { mutableStateOf(c.voice) }
+    fun save(k: String = c.kind) = vm.setTtsRemote(c.copy(kind = k, baseUrl = url.trim(), apiKey = key.trim(), refAudioPath = ref.trim(),
+        promptText = prompt.trim(), model = model.trim(), voice = voice.trim()))
+    SmallTitle(tr("远程服务"))
+    Card(Modifier.fillMaxWidth().padding(Pad2)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(tr("GPT-SoVITS api_v2"), onClick = { save("gsv") }, modifier = Modifier.weight(1f),
+                    colors = if (c.kind == "gsv") ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors())
+                TextButton(tr("OpenAI 兼容"), onClick = { save("openai") }, modifier = Modifier.weight(1f),
+                    colors = if (c.kind == "openai") ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors())
+            }
+            top.yukonga.miuix.kmp.basic.TextField(value = url, onValueChange = { url = it }, label = tr("服务地址，如 http://192.168.1.5:9880"), singleLine = true)
+            top.yukonga.miuix.kmp.basic.TextField(value = key, onValueChange = { key = it }, label = tr("API Key（可空）"), singleLine = true)
+            if (c.kind == "gsv") {
+                top.yukonga.miuix.kmp.basic.TextField(value = ref, onValueChange = { ref = it }, label = tr("参考音频路径（服务器上的）"), singleLine = true)
+                top.yukonga.miuix.kmp.basic.TextField(value = prompt, onValueChange = { prompt = it }, label = tr("参考音频的文字"), singleLine = true)
+            } else {
+                top.yukonga.miuix.kmp.basic.TextField(value = model, onValueChange = { model = it }, label = tr("模型"), singleLine = true)
+                top.yukonga.miuix.kmp.basic.TextField(value = voice, onValueChange = { voice = it }, label = tr("音色"), singleLine = true)
+            }
+            TextButton(tr("保存"), onClick = { save() }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
+        }
+    }
+}
+
+@Composable
+private fun ExternalApiCard(st: UiState, vm: MainViewModel) {
+    val ctx = LocalContext.current
+    val t = st.ts
+    SmallTitle(tr("外部接口"))
+    Card(Modifier.fillMaxWidth().padding(Pad2)) {
+        SwitchPreference(checked = t.httpOn, onCheckedChange = { vm.setTtsHttp(it) }, title = tr("本机 HTTP 接口"),
+            summary = if (t.httpOn) tr("POST /v1/audio/speech 或 GET /tts?text=…，端口 {0}", t.httpPort) else tr("让别的 App / 脚本调用这里的合成（OpenAI 兼容）"))
+        SwitchPreference(checked = t.httpLan, onCheckedChange = { vm.setTtsHttp(t.httpOn, lan = it) }, title = tr("允许局域网访问"),
+            summary = if (t.httpLan) tr("令牌：{0}（请求头 Authorization: Bearer 令牌）", t.httpToken) else tr("默认只允许本机访问"))
+        if (t.httpLan) ArrowPreference(title = tr("重新生成令牌"), onClick = { vm.resetTtsHttpToken() })
+        ArrowPreference(title = tr("设为系统文字转语音引擎"), summary = tr("在系统设置里选 MicMask，读屏和阅读 App 就会用这里的合成"),
+            onClick = {
+                runCatching { ctx.startActivity(android.content.Intent("com.android.settings.TTS_SETTINGS").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    .onFailure { Toast.makeText(ctx, tr("打不开系统设置"), Toast.LENGTH_SHORT).show() }
+            })
+    }
+    SmallTitle(tr("自测"))
+    Card(Modifier.fillMaxWidth().padding(Pad2)) {
+        Column(Modifier.padding(16.dp)) {
+            Text(tr("依次测各引擎（冷启动、长短句、缓存）、本机接口和系统引擎，结果写进报告文件。会占用几分钟。"), fontSize = 13.sp, color = Dim)
+            if (t.selfTest.isNotBlank()) Text(t.selfTest, Modifier.padding(top = 8.dp), fontSize = 12.sp)
+            Spacer(Modifier.height(8.dp))
+            TextButton(if (t.selfTestRunning) tr("自测中…") else tr("开始自测"), onClick = { vm.runTtsSelfTest() },
+                enabled = !t.selfTestRunning && !st.ttsBusy, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
         }
     }
 }
