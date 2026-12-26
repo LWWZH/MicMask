@@ -326,7 +326,7 @@ Apache-2.0 全文见 notices/Apache-2.0.txt。
 
 文字转语音的实验后端「Ming 离线模型」使用 inclusionAI 的 Ming-3.0-tts-0.5B（Qwen2.5-0.5B 主干 + 流匹配头 + 波形 VAE），
 ONNX 导出与量化由 KuroiSenko 完成（`KuroiSenko/ming-3.0-tts-0.5b-onnx`，revision `761bd0dc9eebcb08c3bde162bf242e248d805013`，MIT）。
-App 只在用户点「下载」后从 hf-mirror.com / huggingface.co 下载其中 6 个文件（约 1.04 GB，大小与 sha256 钉在 `MingAssetStore.kt`），不包含在本仓库与 APK 中。
+App 只在用户点「下载」后从 HF 镜像（hf-mirror.com、hf-mirror.net、aifasthub.com、hf-cdn.sufy.com）或 huggingface.co 测速后下载其中 6 个文件（约 1.04 GB，大小与 sha256 钉在 `MingAssetStore.kt`），不包含在本仓库与 APK 中。
 推理流程（`core/MingEngine.kt`）按导出仓库的接口说明与上游 `prompt_contract.py` 的提示词布局用 Kotlin 重写，未复制上游代码。
 debug 包里的基准输入（`app/src/debug/assets/ming_bench/`）由 `tools/ming_bench_prep.py` 从上游参考音频 `lingguang.wav`（MIT）算出。
 数字规范化（`TtsText.kt`）的规则思路参考上游 TalkerTN（MIT），代码为重写。

@@ -11,7 +11,8 @@ import java.io.File
  *    上游权重 inclusionAI/Ming-3.0-tts-0.5B，MIT。见 NOTICE.md。
  *  - 只下合成要用的 6 个文件（约 1.04 GB）：只用 llm_decode（不下 llm_prefill，见 [MingEngine]），
  *    不下 LoRA 图和建音色用的 audio_encoder / speaker_embedding（路线第 7 步再加）。
- *  - 镜像：hf-mirror.com 与 huggingface.co，下载前并发测速排序（[com.taocrypt.micmask.repo.ModelRepo.rankMirrors]），
+ *  - 镜像：hf-mirror.com / hf-mirror.net / aifasthub.com / hf-cdn.sufy.com / huggingface.co（2026-12-27 实测五个都能按
+ *    revision 取到同一文件、支持 Range；海外出口时除 hf-mirror.net 外多数会 302 到 HF 的 CDN），下载前并发测速排序（[com.taocrypt.micmask.repo.ModelRepo.rankMirrors]），
  *    每个文件按排好的顺序试，校验大小 + sha256（sha256 与 HF 的 LFS oid 一致）。和声纹模型同一套 downloadDirect。
  *  - 目录：<外部私有目录>/ming（外部建不出用内部）；MINGBENCH 基准也读这里。
  */
@@ -32,7 +33,13 @@ object MingAssetStore {
     val TOTAL_BYTES: Long get() = MODELS.sumOf { it.size }
 
     /** 镜像根地址（同一 revision）；下载前测速排序 */
-    val MIRRORS = listOf("https://hf-mirror.com", "https://huggingface.co")
+    val MIRRORS = listOf(
+        "https://hf-mirror.com",
+        "https://hf-mirror.net",
+        "https://aifasthub.com",
+        "https://hf-cdn.sufy.com",
+        "https://huggingface.co",
+    )
     fun url(base: String, s: Spec) = "$base/$REPO/resolve/$REVISION/${s.file}"
 
     fun externalDir(ctx: Context) = File(ctx.getExternalFilesDir(null) ?: File(ctx.filesDir, "ext"), "ming")
