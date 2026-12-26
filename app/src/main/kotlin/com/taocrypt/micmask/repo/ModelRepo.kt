@@ -365,6 +365,40 @@ object ModelRepo {
     }
 
     /**
+     * 镜像测速：并发取每个地址的前 1 KB（Range，跟随重定向），按耗时从快到慢排序。
+     * 连不上的不剔除，按原顺序排在最后，仍可作为兜底。用法同 QnnPack 的镜像测速，供 [downloadDirect] 前排序。
+     */
+    fun rankMirrors(urls: List<String>, timeoutMs: Int = 8000): List<String> {
+        if (urls.size < 2) return urls
+        val res = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        val ts = urls.map { u ->
+            Thread {
+                runCatching {
+                    val t = System.nanoTime()
+                    val c = (ascii(u).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = timeoutMs; readTimeout = timeoutMs
+                        instanceFollowRedirects = true
+                        setRequestProperty("Range", "bytes=0-1023")
+                        setRequestProperty("User-Agent", "MicMask")
+                    }
+                    try {
+                        val code = c.responseCode
+                        if (code != 200 && code != 206) throw java.io.IOException("HTTP $code")
+                        val buf = ByteArray(1024); var n = 0
+                        c.inputStream.use { ins -> while (n < buf.size) { val r = ins.read(buf, n, buf.size - n); if (r < 0) break; n += r } }
+                        if (n < 1024) throw java.io.IOException("只收到 $n 字节")
+                    } finally { c.disconnect() }
+                    res[u] = (System.nanoTime() - t) / 1_000_000
+                }.onFailure { L.w("镜像测速 ${u.substringAfter("://").substringBefore('/')} 不可用：${it.message}") }
+            }.also { it.isDaemon = true; it.start() }
+        }
+        ts.forEach { it.join(timeoutMs + 2000L) }
+        val ranked = res.entries.sortedBy { it.value }.map { it.key }
+        L.i("镜像测速：" + res.entries.sortedBy { it.value }.joinToString { it.key.substringAfter("://").substringBefore('/') + " " + it.value + "ms" })
+        return ranked + urls.filter { !res.containsKey(it) }
+    }
+
+    /**
      * 单个文件直链下载（声纹模型等不在仓库清单里的固定文件）：[mirrors] 是同一文件的多个地址，按顺序试，
      * 先写 .part、校验大小与 sha256 后改名为 [dst]。已存在且校验一致直接返回。全部失败抛异常（各地址的原因）。
      */

@@ -194,7 +194,7 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
                         }
                     })
                 Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("仅支持中文，英文和数字会被忽略"), Modifier.weight(1f), fontSize = 12.sp, color = Dim)
+                    Text(tr("仅支持中文；数字会读成汉字，英文会被忽略"), Modifier.weight(1f), fontSize = 12.sp, color = Dim)
                     if (st.ttsText.isNotEmpty()) Text(tr("清空"), Modifier.clip(RoundedCornerShape(10.dp)).clickable { vm.setTtsText("") }
                         .padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 12.sp, color = MiuixTheme.colorScheme.primary)
                     Text(tr("{0} 字", st.ttsText.count { !it.isWhitespace() }), Modifier.padding(start = 8.dp), fontSize = 12.sp, color = Dim)
@@ -317,6 +317,33 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
                         colors = ButtonDefaults.textButtonColorsPrimary())
                     IconButton(onClick = { vm.deleteLibrary(e) }) { Icon(MiuixIcons.Delete, tr("删除"), tint = Color(0xFFE5484D)) }
                 }
+            }
+        }
+
+        // ---- Ming 离线模型（实验） ----
+        SmallTitle(tr("Ming 离线模型（实验）"))
+        Card(Modifier.fillMaxWidth().padding(Pad2)) {
+            Column(Modifier.padding(16.dp)) {
+                val mdl = st.dlId == "ming"
+                Text(tr("Ming-3.0-tts-0.5B 是另一套合成模型，支持中英文，输出 44.1 kHz。目前只下载模型、做真机测速，合成界面还没接入。"), fontSize = 13.sp, color = Dim)
+                Text(when {
+                    st.ts.mingReady -> tr("已下载（{0} MB）", "%.0f".format(st.ts.mingBytes / 1048576.0))
+                    st.ts.mingBytes > 0 -> tr("下载了一部分（{0} MB），继续下载只补缺的", "%.0f".format(st.ts.mingBytes / 1048576.0))
+                    else -> tr("未下载，共约 {0} MB", "%.0f".format(com.taocrypt.micmask.MingAssetStore.TOTAL_BYTES / 1048576.0))
+                }, Modifier.padding(top = 6.dp), fontSize = 13.sp)
+                if (mdl) {
+                    Spacer(Modifier.height(10.dp))
+                    LinearProgressIndicator(progress = st.dlProgress)
+                    Text("%.0f%%  %s".format(st.dlProgress * 100, st.dlName), fontSize = 12.sp, color = Dim)
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!st.ts.mingReady) TextButton(if (mdl) tr("下载中…") else tr("下载（自动测速选镜像）"), onClick = { vm.downloadMing() },
+                        enabled = st.dlId == null, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+                    if (st.ts.mingBytes > 0 && !mdl) TextButton(tr("删除"), onClick = { vm.deleteMing() }, modifier = Modifier.weight(1f))
+                }
+                Text(tr("模型 MIT 许可：inclusionAI/Ming-3.0-tts-0.5B，ONNX 导出 KuroiSenko/ming-3.0-tts-0.5b-onnx"),
+                    Modifier.padding(top = 8.dp), fontSize = 11.sp, color = Dim)
             }
         }
 

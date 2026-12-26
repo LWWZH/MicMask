@@ -3384,5 +3384,18 @@
   "固定用 {0}：同样的文字和参数会读得一样，改了一句时其余句子直接复用": "Always uses {0}: the same text and settings read the same way, and unchanged sentences are reused when you edit one",
   "每次随机，上次用的是 {0}": "Random each time; last used {0}",
   "每次随机；合成一次后可以锁定喜欢的读法": "Random each time; after a run you can lock a reading you like",
-  "锁定上次的种子（{0}）": "Lock last seed ({0})"
+  "锁定上次的种子（{0}）": "Lock last seed ({0})",
+  "测速选镜像…": "Testing mirror speed…",
+  "Ming 离线模型": "Ming offline model",
+  "Ming 离线模型已就绪": "Ming offline model is ready",
+  "Ming 下载失败：{0}": "Ming download failed: {0}",
+  "已删除 Ming 离线模型，释放 {0} MB": "Deleted the Ming offline model, freed {0} MB",
+  "仅支持中文；数字会读成汉字，英文会被忽略": "Chinese only; numbers are read out in Chinese, English is ignored",
+  "Ming 离线模型（实验）": "Ming offline model (experimental)",
+  "Ming-3.0-tts-0.5B 是另一套合成模型，支持中英文，输出 44.1 kHz。目前只下载模型、做真机测速，合成界面还没接入。": "Ming-3.0-tts-0.5B is a second synthesis model that supports Chinese and English at 44.1 kHz. For now you can download it and run the on-device benchmark; it is not wired into synthesis yet.",
+  "已下载（{0} MB）": "Downloaded ({0} MB)",
+  "下载了一部分（{0} MB），继续下载只补缺的": "Partly downloaded ({0} MB); downloading again only fetches what is missing",
+  "未下载，共约 {0} MB": "Not downloaded, about {0} MB",
+  "下载（自动测速选镜像）": "Download (picks the fastest mirror)",
+  "模型 MIT 许可：inclusionAI/Ming-3.0-tts-0.5B，ONNX 导出 KuroiSenko/ming-3.0-tts-0.5b-onnx": "Model under MIT: inclusionAI/Ming-3.0-tts-0.5B, ONNX export by KuroiSenko/ming-3.0-tts-0.5b-onnx"
 }

@@ -13,7 +13,7 @@ import java.io.File
  * Ming-3.0-tts-0.5B 真机基准（仅 debug 包，路线第 2 步）。文件驱动，和 TTSAUTORUN 一样：
  * ```
  * <外部目录>/MINGBENCH          存在即触发
- * <外部目录>/ming/              模型：llm_decode.onnx llm_weights.bin flow_head.onnx aggregator.onnx vocoder.onnx token_embedding.onnx
+ * 模型：TTS 页「Ming 离线模型」下载的那 6 个文件（[MingAssetStore.dir]，一般是 <外部目录>/ming/；手动 adb push 到那里也行）
  * <外部目录>/ming_threads.txt   可选，ORT 线程数（默认 4）
  * <外部目录>/ming_runs.txt      可选，每条测几次（默认 3，另加 1 次预热不计）
  * ```
@@ -41,7 +41,7 @@ object MingBench {
         rep.put("threads", threads); rep.put("runs", runs)
         rep.put("model", "KuroiSenko/ming-3.0-tts-0.5b-onnx@761bd0dc, decode-only")
         L.i("=== $TAG 触发 threads=$threads runs=$runs ===")
-        val dir = File(ext, "ming")
+        val dir = MingAssetStore.dir(ctx)
         val e = MingEngine(dir)
         try {
             val miss = e.missing()

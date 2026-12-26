@@ -30,6 +30,9 @@ data class TtsUi(
     val lastSeed: Long = -1L,
     /** 上一次合成里直接复用缓存的段数 */
     val lastCacheHits: Int = 0,
+    /** Ming-3.0-tts 离线模型（实验）是否下齐、占用字节 */
+    val mingReady: Boolean = false,
+    val mingBytes: Long = 0L,
 )
 
 data class FileVcUi(
@@ -6302,9 +6305,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (e in refs) e else (refs.firstOrNull() ?: "calm")
             },
         )
+        refreshMing()
         val assetsOk = TtsAssetStore.assetsReady(ctx)
         L.i("refreshTtsModels ready=${st.ready} assets=$assetsOk refs=$refs " +
             "missing=${st.missing} 总模型 ${"%.1f".format(st.totalMb)} MB")
+    }
+
+    fun refreshMing() {
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(mingReady = MingAssetStore.ready(ctx), mingBytes = MingAssetStore.bytes(ctx)))
+    }
+
+    /** 下载 Ming-3.0-tts-0.5B 离线模型（约 1.04 GB）：先测速给镜像排序，只下缺的，sha256 校验 */
+    fun downloadMing() {
+        if (_state.value.dlId != null) return
+        _state.value = _state.value.copy(dlId = "ming", dlProgress = 0f, dlName = tr("测速选镜像…"))
+        com.taocrypt.micmask.repo.DownloadService.start(ctx, tr("Ming 离线模型"), com.taocrypt.micmask.repo.DownloadNetHint.TOPIC_TTS)
+        viewModelScope.launch {
+            val r = try { withContext(Dispatchers.IO) {
+                runCatching { MingAssetStore.download(ctx) { p, n -> _state.value = _state.value.copy(dlProgress = p, dlName = n); com.taocrypt.micmask.repo.DownloadService.progress(ctx, p, n) } }
+            } } finally { com.taocrypt.micmask.repo.DownloadService.stop(ctx) }
+            _state.value = _state.value.copy(dlId = null, dlName = "",
+                toast = r.fold({ tr("Ming 离线模型已就绪") }, { L.e("Ming 下载失败", it); tr("Ming 下载失败：{0}", it.message) + dlFailNote(it, com.taocrypt.micmask.repo.DownloadNetHint.TOPIC_TTS) }))
+            refreshMing()
+        }
+    }
+
+    fun deleteMing() {
+        if (_state.value.dlId == "ming") return
+        viewModelScope.launch(Dispatchers.IO) {
+            val b = MingAssetStore.delete(ctx)
+            L.i("UI 删除 Ming 模型 ${b / 1048576}MB")
+            withContext(Dispatchers.Main) {
+                refreshMing()
+                _state.value = _state.value.copy(toast = tr("已删除 Ming 离线模型，释放 {0} MB", "%.0f".format(b / 1048576.0)))
+            }
+        }
     }
 
     fun setTtsEmotion(emo: String) {
