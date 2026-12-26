@@ -9,7 +9,7 @@ import java.io.File
  *
  *  - 来源：KuroiSenko/ming-3.0-tts-0.5b-onnx，钉在 revision 761bd0dc（2026-12-22）；MIT。
  *    上游权重 inclusionAI/Ming-3.0-tts-0.5B，MIT。见 NOTICE.md。
- *  - 只下合成要用的 6 个文件（约 1.04 GB）：只用 llm_decode（不下 llm_prefill，见 [MingEngine]），
+ *  - 只下合成要用的 6 个模型文件（约 1.04 GB）+ 3 个分词器文件（约 4.3 MB）：只用 llm_decode（不下 llm_prefill，见 [MingEngine]），
  *    不下 LoRA 图和建音色用的 audio_encoder / speaker_embedding（路线第 7 步再加）。
  *  - 镜像：hf-mirror.com / hf-mirror.net / aifasthub.com / hf-cdn.sufy.com / huggingface.co（2026-12-27 实测五个都能按
  *    revision 取到同一文件、支持 Range；海外出口时除 hf-mirror.net 外多数会 302 到 HF 的 CDN），下载前并发测速排序（[com.taocrypt.micmask.repo.ModelRepo.rankMirrors]），
@@ -29,6 +29,10 @@ object MingAssetStore {
         Spec("aggregator.onnx", 64_022_540L, "1aec6f1d9cfda69fb96e0b803addcf881616ad0af2c0a211ae08e288a1dc61b9"),
         Spec("vocoder.onnx", 234_957_699L, "e87d375790cf848fad0837d0193bcebf8b31ae100b2eac2a3846d40fd79d3e55"),
         Spec("token_embedding.onnx", 272_269_730L, "7dd1fb19d4908c3da001742a04c19cf29a14c623f39bf65db1ddf58063868424"),
+        // 分词器（core/QwenTokenizer），端上把文字直接转 token，不再依赖预算的 .ids
+        Spec("vocab.json", 2_776_833L, "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"),
+        Spec("merges.txt", 1_671_853L, "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"),
+        Spec("added_tokens.json", 1_785L, "34394b1e16d7da2db16618bd43a0f970902ade0075480bcd812fe62d559ec319"),
     )
     val TOTAL_BYTES: Long get() = MODELS.sumOf { it.size }
 
