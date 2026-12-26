@@ -1,0 +1,251 @@
+package com.taocrypt.micmask
+
+/**
+ * 文字转语音的文本层：数字规范化 + 长文本切句。不依赖 Android，GSV 与以后的 Ming 后端共用。
+ *
+ * ## 规范化（[normalize]）
+ *
+ * 端侧 G2P 只认汉字，以前「2026年」「50%」「13800138000」会被整段丢掉。这里先把它们读成汉字：
+ *
+ * | 输入 | 输出 |
+ * |---|---|
+ * | 2026年12月27日、2026-12-27 | 二零二六年十二月二十七日 |
+ * | 12:30 / 8:05:09 | 十二点三十分 / 八点零五分零九秒 |
+ * | 50% / 3.5% | 百分之五十 / 百分之三点五 |
+ * | 3.14 / -5 | 三点一四 / 负五 |
+ * | 3-5 / 3~5 | 三到五 |
+ * | 13800138000、010-12345678 | 逐位读，1 读「幺」 |
+ * | 1,234,567 | 一百二十三万四千五百六十七 |
+ * | 5km 3kg 20℃ | 五公里 三公斤 二十摄氏度 |
+ *
+ * 规则思路参考 Ming-3.0-tts 的 TalkerTN（MIT，inclusionAI），代码是按需重写的精简版，未复制其规则表。
+ *
+ * ## 切句（[split]）
+ *
+ * 先按句末标点（。！？；…和换行）切，太短的句子并到后一句，超过上限的再按逗号切，
+ * 仍超的硬切。长度按「可读字符」数（汉字、字母、数字），标点不计。
+ * GSV 每段建议 ≤ 50 字；Ming 每次调用上限 140 帧（约 11 秒，约 45 个汉字）。
+ */
+object TtsText {
+
+    /** 一段待合成文本，以及它之后要插的停顿（毫秒） */
+    data class Segment(val text: String, val pauseAfterMs: Int)
+
+    const val PAUSE_MS = 300
+    const val PARAGRAPH_PAUSE_MS = 500
+
+    private val DIGIT = "零一二三四五六七八九"
+
+    // ------------------------------------------------------------------ 规范化
+
+    fun normalize(input: String): String {
+        var s = toHalfWidth(input)
+        // 千分位：1,234,567 直接读成整数（只认三位一组；先于电话规则，免得被当成长编号逐位读）
+        s = Regex("""(?<![\d.])\d{1,3}(?:,\d{3})+(?![\d,])""").replace(s) { int(it.value.replace(",", "")) }
+        // 单位（放在数字转换前，靠数字定位）
+        s = Regex("""(\d)\s*(°C|℃)""").replace(s) { it.groupValues[1] + "摄氏度" }
+        s = Regex("""(\d)\s*(km|KM|Km)(?![A-Za-z])""").replace(s) { it.groupValues[1] + "公里" }
+        s = Regex("""(\d)\s*(kg|KG|Kg)(?![A-Za-z])""").replace(s) { it.groupValues[1] + "公斤" }
+        s = Regex("""(\d)\s*cm(?![A-Za-z])""").replace(s) { it.groupValues[1] + "厘米" }
+        s = Regex("""(\d)\s*mm(?![A-Za-z])""").replace(s) { it.groupValues[1] + "毫米" }
+        s = Regex("""(\d)\s*(ml|mL)(?![A-Za-z])""").replace(s) { it.groupValues[1] + "毫升" }
+        // 日期
+        s = Regex("""(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)""").replace(s) {
+            digits(it.groupValues[1], yao = false) + "年" + int(it.groupValues[2]) + "月" + int(it.groupValues[3]) + "日"
+        }
+        s = Regex("""(?<!\d)(\d{4})\s*年""").replace(s) { digits(it.groupValues[1], yao = false) + "年" }
+        s = Regex("""(\d{1,2})\s*月""").replace(s) { int(it.groupValues[1]) + "月" }
+        s = Regex("""(\d{1,2})\s*([日号])""").replace(s) { int(it.groupValues[1]) + it.groupValues[2] }
+        // 时刻
+        s = Regex("""(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)""").replace(s) { m ->
+            val h = m.groupValues[1].toInt(); val mi = m.groupValues[2]; val se = m.groupValues[3]
+            if (h > 24 || mi.toInt() > 59) return@replace m.value
+            val sb = StringBuilder(int(h.toString())).append('点')
+            if (mi != "00" || se.isNotEmpty()) sb.append(minSec(mi)).append('分')
+            if (se.isNotEmpty()) sb.append(minSec(se)).append('秒')
+            sb.toString()
+        }
+        // 电话 / 长编号：带区号的 0xx-xxxxxxx，或连续 7 位以上，逐位读
+        s = Regex("""(?<!\d)0\d{2,3}-\d{7,8}(?!\d)""").replace(s) { m ->
+            m.value.split('-').joinToString("，") { digits(it, yao = true) }
+        }
+        s = Regex("""(?<![\d.])\d{7,}(?![\d.])""").replace(s) { digits(it.value, yao = true) }
+        // 百分数
+        s = Regex("""(-?)(\d+(?:\.\d+)?)\s*%""").replace(s) { m ->
+            (if (m.groupValues[1].isNotEmpty()) "负" else "") + "百分之" + number(m.groupValues[2])
+        }
+        // 范围 3-5 / 3~5
+        s = Regex("""(\d+(?:\.\d+)?)\s*[-~～]\s*(\d+(?:\.\d+)?)""").replace(s) {
+            number(it.groupValues[1]) + "到" + number(it.groupValues[2])
+        }
+        // 负数：前面不是字母数字时的 -5
+        s = Regex("""(?<![\dA-Za-z])-(\d)""").replace(s) { "负" + it.groupValues[1] }
+        // 其余数字（含小数）
+        s = Regex("""\d+(?:\.\d+)?""").replace(s) { number(it.value) }
+        return s
+    }
+
+    private fun toHalfWidth(s: String): String {
+        val sb = StringBuilder(s.length)
+        for (c in s) sb.append(
+            when (c) {
+                in '０'..'９' -> '0' + (c - '０')
+                '％' -> '%'; '．' -> '.'; '：' -> if (sb.lastOrNull()?.isDigit() == true) ':' else c
+                '－' -> '-'; '～' -> '~'
+                else -> c
+            }
+        )
+        return sb.toString()
+    }
+
+    /** 逐位读（年份、电话）；yao=true 时 1 读「幺」 */
+    fun digits(d: String, yao: Boolean): String = buildString {
+        for (c in d) if (c.isDigit()) append(if (yao && c == '1') '幺' else DIGIT[c - '0'])
+    }
+
+    private fun minSec(two: String): String =
+        if (two.length == 2 && two[0] == '0') "零" + DIGIT[two[1] - '0'] else int(two)
+
+    /** 整数或小数 */
+    fun number(n: String): String {
+        val dot = n.indexOf('.')
+        if (dot < 0) return int(n)
+        return int(n.substring(0, dot)) + "点" + digits(n.substring(dot + 1), yao = false)
+    }
+
+    /** 整数读法，支持到千亿；更长的退回逐位读 */
+    fun int(n: String): String {
+        val t = n.trimStart('0')
+        if (t.isEmpty()) return "零"
+        if (t.length > 12) return digits(t, yao = false)
+        val v = t.toLong()
+        val groups = longArrayOf(v / 100_000_000, (v / 10_000) % 10_000, v % 10_000)
+        val names = arrayOf("亿", "万", "")
+        val out = StringBuilder()
+        var gap = false
+        for (k in 0..2) {
+            val g = groups[k].toInt()
+            if (g == 0) { if (out.isNotEmpty()) gap = true; continue }
+            if (out.isNotEmpty() && (gap || g < 1000)) out.append('零')
+            out.append(under10k(g, out.isNotEmpty())).append(names[k])
+            gap = false
+        }
+        return out.toString()
+    }
+
+    /** 0 < x < 10000；inner=true 表示前面已有高位（十位的「一」要读出来，如「一万零一十」） */
+    private fun under10k(x: Int, inner: Boolean): String {
+        val units = arrayOf("", "十", "百", "千")
+        val ds = x.toString().map { it - '0' }
+        val sb = StringBuilder()
+        var zero = false
+        for ((i, d) in ds.withIndex()) {
+            val pos = ds.size - 1 - i
+            if (d == 0) { zero = sb.isNotEmpty(); continue }
+            if (zero) { sb.append('零'); zero = false }
+            // 10–19 开头不读「一十」
+            if (!(d == 1 && pos == 1 && sb.isEmpty() && !inner)) sb.append(DIGIT[d])
+            sb.append(units[pos])
+        }
+        return sb.toString()
+    }
+
+    // ------------------------------------------------------------------ 切句
+
+    private const val STOP = "。！？!?；;…"
+    private const val COMMA = "，,、：:"
+
+    private fun speakable(c: Char) = c.isLetterOrDigit()
+    fun units(s: String): Int = s.count(::speakable)
+
+    /**
+     * 切成若干段。
+     * @param maxUnits 每段最多可读字符数
+     * @param minUnits 少于这个数的句子并到后一句
+     */
+    fun split(text: String, maxUnits: Int = 50, minUnits: Int = 6): List<Segment> {
+        // 1. 句末标点与换行
+        data class Piece(val text: String, val paragraphEnd: Boolean)
+        val raw = ArrayList<Piece>()
+        val cur = StringBuilder()
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '\n' || c == '\r') {
+                if (cur.isNotBlank()) raw.add(Piece(cur.toString().trim(), true))
+                else if (raw.isNotEmpty()) raw[raw.size - 1] = raw.last().copy(paragraphEnd = true)
+                cur.clear(); i++; continue
+            }
+            cur.append(c)
+            if (c in STOP) {
+                // 连续的句末标点和右引号跟着上一句走
+                while (i + 1 < text.length && (text[i + 1] in STOP || text[i + 1] in "”’」』\"')）")) {
+                    i++; cur.append(text[i])
+                }
+                raw.add(Piece(cur.toString().trim(), false)); cur.clear()
+            }
+            i++
+        }
+        if (cur.isNotBlank()) raw.add(Piece(cur.toString().trim(), false))
+
+        // 2. 超长句按逗号再切，仍超就硬切
+        val pieces = ArrayList<Piece>()
+        for (p in raw) {
+            if (units(p.text) <= maxUnits) { pieces.add(p); continue }
+            val parts = cutAt(p.text, COMMA, maxUnits).flatMap { hardCut(it, maxUnits) }
+            parts.forEachIndexed { k, s -> pieces.add(Piece(s, p.paragraphEnd && k == parts.lastIndex)) }
+        }
+
+        // 3. 太短的并到后一句（不跨段落）
+        val merged = ArrayList<Piece>()
+        var acc: Piece? = null
+        for (p in pieces) {
+            val a = acc
+            acc = if (a == null) p
+            else if (!a.paragraphEnd && units(a.text) < minUnits && units(a.text) + units(p.text) <= maxUnits)
+                Piece(a.text + p.text, p.paragraphEnd)
+            else { merged.add(a); p }
+        }
+        acc?.let { last ->
+            // 最后一句太短就并到前一句
+            val prev = merged.lastOrNull()
+            if (prev != null && !prev.paragraphEnd && units(last.text) < minUnits &&
+                units(prev.text) + units(last.text) <= maxUnits
+            ) merged[merged.size - 1] = Piece(prev.text + last.text, last.paragraphEnd)
+            else merged.add(last)
+        }
+
+        val out = merged.filter { units(it.text) > 0 }
+        return out.mapIndexed { k, p ->
+            Segment(p.text, if (k == out.lastIndex) 0 else if (p.paragraphEnd) PARAGRAPH_PAUSE_MS else PAUSE_MS)
+        }
+    }
+
+    /** 在 seps 之后切，贪心凑到不超过 max */
+    private fun cutAt(s: String, seps: String, max: Int): List<String> {
+        val parts = ArrayList<String>()
+        val cur = StringBuilder()
+        for (c in s) { cur.append(c); if (c in seps) { parts.add(cur.toString()); cur.clear() } }
+        if (cur.isNotEmpty()) parts.add(cur.toString())
+        val out = ArrayList<String>()
+        val acc = StringBuilder()
+        for (p in parts) {
+            if (acc.isNotEmpty() && units(acc.toString()) + units(p) > max) { out.add(acc.toString()); acc.clear() }
+            acc.append(p)
+        }
+        if (acc.isNotEmpty()) out.add(acc.toString())
+        return out.map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun hardCut(s: String, max: Int): List<String> {
+        if (units(s) <= max) return listOf(s)
+        val out = ArrayList<String>()
+        val cur = StringBuilder(); var n = 0
+        for (c in s) {
+            if (speakable(c) && n == max) { out.add(cur.toString()); cur.clear(); n = 0 }
+            cur.append(c); if (speakable(c)) n++
+        }
+        if (cur.isNotEmpty()) out.add(cur.toString())
+        return out
+    }
+}

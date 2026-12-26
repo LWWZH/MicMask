@@ -6465,46 +6465,69 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             ?: error(tr("读取参考特征失败：ref_{0}.refbin", emo))
         val refText = RefFeatureStore.REF_TEXTS[emo] ?: ""
 
-        _state.value = _state.value.copy(
-            ttsStage = tr("推理中（AR 循环）…"), ttsProgress = 0.3f)
+        // 数字规范化 + 切句：长文本分段合成，段间插停顿（TtsText 与以后的 Ming 后端共用）
+        val segs = TtsText.split(TtsText.normalize(text), maxUnits = 50)
+            .filter { seg -> seg.text.any { it in '\u4e00'..'\u9fff' } }
+        if (segs.isEmpty()) {
+            error(tr("文本里没有可读的汉字。端侧 G2P 只支持中文，英文和 emoji 会被丢掉 —— 请改成中文再合成。"))
+        }
+        val n = segs.size
+        sb.append(tr("分 {0} 段合成\n", n))
+        L.i("tts> 分 $n 段：" + segs.joinToString(" | ") { it.text })
 
-        // ⚠️ onStep 必须传：AR 循环在真机上要跑几十秒到两分钟，
-        // 不回调的话进度条会一直停在一个值上，用户看到的就是「点下去没反应」，
-        // 很容易被当成「卡死 / 合成失败 / 闪退」。
+        val pieces = ArrayList<FloatArray>(n * 2)
+        var g2pMs = 0L; var bertMs = 0L; var encMs = 0L; var preMs = 0L; var arMs = 0L; var vitsMs = 0L; var steps = 0
         val tAr = System.currentTimeMillis()
-        val (audio, tm) = e!!.synthesize(
-            text = text,
-            refText = refText,
-            ref = ref.feat,
-            temperature = _state.value.ttsTemperature,
-            topK = _state.value.ttsTopK,
-            topP = _state.value.ttsTopP,
-            repetition = _state.value.ttsRepetition,
-            minSteps = 45,
-            onStep = { step ->
-                // AR 长度未知，用「已跑步数」做渐进式进度（每步最多推进到 90%）
-                val p = (0.3f + 0.6f * (1f - kotlin.math.exp(-step / 60f))).coerceAtMost(0.9f)
-                // 每 10 步打一条日志：UI 看不到进度条时，靠 logcat 也能确认「活着在跑」
-                if (step % 10 == 0) {
-                    L.i("tts> AR 第 %d 步，已用 %.1f 秒".format(step, (System.currentTimeMillis() - tAr) / 1000f))
-                }
-                _state.value = _state.value.copy(
-                    ttsStage = tr("推理中（AR 第 %d 步，%.0f 秒）…").format(
-                        step, (System.currentTimeMillis() - tAr) / 1000f),
-                    ttsProgress = p,
-                    ttsArSteps = step,
-                )
-            },
-        )
+        for ((k, seg) in segs.withIndex()) {
+            val segTag = if (n > 1) tr("第 {0}/{1} 段，", k + 1, n) else ""
+            val p0 = 0.3f + 0.65f * k / n
+            val span = 0.65f / n
+            _state.value = _state.value.copy(ttsStage = tr("推理中（{0}AR 循环）…", segTag), ttsProgress = p0)
+            // ⚠️ onStep 必须传：AR 循环在真机上要跑几十秒到两分钟，
+            // 不回调的话进度条会一直停在一个值上，用户看到的就是「点下去没反应」，
+            // 很容易被当成「卡死 / 合成失败 / 闪退」。
+            val (audio, tm) = e!!.synthesize(
+                text = seg.text,
+                refText = refText,
+                ref = ref.feat,
+                temperature = _state.value.ttsTemperature,
+                topK = _state.value.ttsTopK,
+                topP = _state.value.ttsTopP,
+                repetition = _state.value.ttsRepetition,
+                minSteps = 45,
+                onStep = { step ->
+                    // AR 长度未知，用「已跑步数」做渐进式进度（本段最多推进到 90%）
+                    val p = p0 + span * (0.9f * (1f - kotlin.math.exp(-step / 60f)))
+                    // 每 10 步打一条日志：UI 看不到进度条时，靠 logcat 也能确认「活着在跑」
+                    if (step % 10 == 0) {
+                        L.i("tts> 段 %d/%d AR 第 %d 步，已用 %.1f 秒".format(
+                            k + 1, n, step, (System.currentTimeMillis() - tAr) / 1000f))
+                    }
+                    _state.value = _state.value.copy(
+                        ttsStage = tr("推理中（{0}AR 第 %d 步，%.0f 秒）…", segTag).format(
+                            step, (System.currentTimeMillis() - tAr) / 1000f),
+                        ttsProgress = p,
+                        ttsArSteps = steps + step,
+                    )
+                },
+            )
+            pieces.add(audio)
+            if (seg.pauseAfterMs > 0) pieces.add(FloatArray(TtsEngine.SAMPLE_RATE * seg.pauseAfterMs / 1000))
+            g2pMs += tm.g2pMs; bertMs += tm.bertMs; encMs += tm.encoderMs; preMs += tm.prefillMs
+            arMs += tm.arMs; vitsMs += tm.vitsMs; steps += tm.arSteps
+            if (n > 1) sb.append(tr("段 {0}：{1} 步，{2} ms\n", k + 1, tm.arSteps, tm.totalMs))
+        }
+        val audio = FloatArray(pieces.sumOf { it.size })
+        run { var o = 0; for (p in pieces) { System.arraycopy(p, 0, audio, o, p.size); o += p.size } }
+        val msPerStep = if (steps == 0) 0.0 else arMs.toDouble() / steps
 
-        sb.append("G2P %d ms\n".format(tm.g2pMs))
-        sb.append("BERT %d ms\n".format(tm.bertMs))
-        sb.append("encoder %d ms\n".format(tm.encoderMs))
-        sb.append("prefill %d ms\n".format(tm.prefillMs))
-        sb.append(tr("AR %d 步 %.1f ms/帧 共 %d ms\n").format(
-            tm.arSteps, tm.msPerStep(), tm.arMs))
-        sb.append("vits %d ms\n".format(tm.vitsMs))
-        sb.append(tr("合计 %d ms\n").format(tm.totalMs))
+        sb.append("G2P %d ms\n".format(g2pMs))
+        sb.append("BERT %d ms\n".format(bertMs))
+        sb.append("encoder %d ms\n".format(encMs))
+        sb.append("prefill %d ms\n".format(preMs))
+        sb.append(tr("AR %d 步 %.1f ms/帧 共 %d ms\n").format(steps, msPerStep, arMs))
+        sb.append("vits %d ms\n".format(vitsMs))
+        sb.append(tr("合计 %d ms\n").format(System.currentTimeMillis() - tAr))
 
         // 归一化防削波，再落盘
         var peak = 0f
@@ -6536,7 +6559,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         return f to SynthInfo(
             seconds = audio.size.toFloat() / TtsEngine.SAMPLE_RATE,
-            totalMs = totalMs, steps = tm.arSteps, msPerStep = tm.msPerStep(),
+            totalMs = totalMs, steps = steps, msPerStep = msPerStep,
             rms = rms, log = sb.toString(),
         )
     }

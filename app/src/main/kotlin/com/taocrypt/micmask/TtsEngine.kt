@@ -320,7 +320,7 @@ class TtsEngine(private val assetsDir: File, private val modelDir: File) {
     /**
      * 合成。
      *
-     * @param text       目标文本（建议纯中文；数字/英文会被丢弃）
+     * @param text       目标文本，一段（建议 ≤ 50 字）；数字应先经 [TtsText.normalize]，英文会被丢弃
      * @param refText    参考音频对应文本（日文参考可为空串）
      * @param ref        参考音频预计算特征
      * @param temperature/topK/topP/repetition  采样参数（默认值 = 官方默认）
