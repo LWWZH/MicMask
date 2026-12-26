@@ -21,6 +21,17 @@ import java.util.Locale
 import kotlin.math.abs
 
 /** 文件变声 SVC / 人声分离的界面状态（从 [UiState] 拆出，见 [UiState.fv]） */
+/** 文字转语音的种子状态（单独成组，见 [UiState.fv] 的寄存器说明） */
+data class TtsUi(
+    /** 锁定后每次都用 [seed]；不锁时每次随机取，结果写进 [lastSeed] */
+    val seedLocked: Boolean = false,
+    val seed: Long = -1L,
+    /** 上一次合成实际用的种子（-1 = 还没合成过） */
+    val lastSeed: Long = -1L,
+    /** 上一次合成里直接复用缓存的段数 */
+    val lastCacheHits: Int = 0,
+)
+
 data class FileVcUi(
     val fileSvcSel: String? = null,
     val fileSvcSpk: Int = 0,
@@ -413,6 +424,7 @@ data class UiState(
     val gridLayout: Boolean = true,
     /** 文件变声 SVC / 人声分离的状态单独成组：UiState 构造参数超过 255 个寄存器时 D8 生成的 copy/构造调用会被 ART 拒绝（VerifyError） */
     val fv: FileVcUi = FileVcUi(),
+    val ts: TtsUi = TtsUi(),
 ) {
     val fileSvcSel: String? = fv.fileSvcSel
     val fileSvcSpk: Int = fv.fileSvcSpk
@@ -497,7 +509,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
-    private var ttsEngine: TtsEngine? = null
+    /** 当前文字转语音后端（按需加载）；以后加 Ming 时按用户选择切换 */
+    private var ttsBackend: TtsBackend? = null
+    /** 已合成片段缓存：锁定种子后只改一句时，其余段直接复用 */
+    private val ttsCache = TtsPcmCache()
     private var pendingSrc: Uri? = null
     private var pending16k: FloatArray? = null
         set(v) { field = v; _srcWave.value = v?.let { AudioIo.waveOf(it) } }
@@ -674,6 +689,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             ttsTopK = prefs.getInt("ttsTopK", 15),
             ttsTopP = prefs.getFloat("ttsTopP", 1.0f),
             ttsRepetition = prefs.getFloat("ttsRepetition", 1.35f),
+            ts = TtsUi(seedLocked = prefs.getBoolean("ttsSeedLocked", false), seed = prefs.getLong("ttsSeed", -1L)),
             qqAutoSend = prefs.getBoolean("qqAutoSend", false),
             // 默认外放：耳机通路已实测证伪（耳机麦收不到喇叭声）
             qqHeadsetMode = prefs.getBoolean("qqHeadsetMode", false),).let { __u -> __u.copy(fv = __u.fv.copy(fileSvcSel = prefs.getString(SvcModels.PREF_SEL, null),
@@ -5540,7 +5556,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteTtsModels() {
         val s = _state.value
         if (s.ttsBusy || s.dlId == "tts" || s.importing) { _state.value = s.copy(toast = tr("正在合成或下载，完成后再删")); return }
-        val e = ttsEngine; ttsEngine = null
+        val e = ttsBackend; ttsBackend = null
+        ttsCache.clear()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { e?.close() }
             val b = TtsAssetStore.deleteModels(ctx)
@@ -6328,6 +6345,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(ttsRepetition = v)
     }
 
+    /** 锁定 / 解锁种子。锁定时若还没有种子值，就锁定上一次用的 */
+    fun setTtsSeedLocked(v: Boolean) {
+        val ts = _state.value.ts
+        val seed = if (v && ts.seed < 0) ts.lastSeed else ts.seed
+        prefs.edit().putBoolean("ttsSeedLocked", v).putLong("ttsSeed", seed).apply()
+        _state.value = _state.value.copy(ts = ts.copy(seedLocked = v && seed >= 0, seed = seed))
+    }
+
+    /** 把上一次合成用的种子锁定下来，再合成就能复现同样的读法 */
+    fun reuseLastTtsSeed() {
+        val ts = _state.value.ts
+        if (ts.lastSeed < 0) return
+        prefs.edit().putBoolean("ttsSeedLocked", true).putLong("ttsSeed", ts.lastSeed).apply()
+        _state.value = _state.value.copy(ts = ts.copy(seedLocked = true, seed = ts.lastSeed))
+    }
+
     /** 文字转语音：语速和高级采样参数恢复默认（语气不动） */
     fun resetTtsParams() {
         prefs.edit().remove("ttsSpeed").remove("ttsTemperature").remove("ttsTopK").remove("ttsTopP").remove("ttsRepetition").apply()
@@ -6444,58 +6477,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val t0 = System.currentTimeMillis()
         val sb = StringBuilder()
 
-        // 引擎按需加载（615 MB 模型，不想拖慢启动）
-        var e = ttsEngine
-        if (e == null || !e.loaded) {
-            runCatching { e?.close() }
-            val ne = TtsEngine(TtsAssetStore.dir(ctx), TtsAssetStore.dir(ctx))
-            val info = ne.load(threads = 4)
+        // 后端按需加载（615 MB 模型，不想拖慢启动）
+        var be = ttsBackend
+        if (be == null || !be.loaded) {
+            runCatching { be?.close() }
+            val dir = TtsAssetStore.dir(ctx)
+            val nb = GsvBackend(dir) { v ->
+                RefFeatureStore.load(ctx, v)?.let { it.feat to (RefFeatureStore.REF_TEXTS[v] ?: "") }
+            }
+            val info = nb.load(threads = 4)
             sb.append(tr("引擎加载：")).append(info).append('\n')
-            L.i("TtsEngine $info")
-            if (!ne.loaded) {
-                ne.close()
+            L.i("TtsBackend ${nb.id} $info")
+            if (!nb.loaded) {
+                nb.close()
                 error(tr("TTS 引擎加载失败：{0}", info))
             }
-            ttsEngine = ne
-            e = ne
+            ttsBackend = nb
+            be = nb
         }
         _state.value = _state.value.copy(ttsStage = tr("读取参考特征…"), ttsProgress = 0.1f)
+        // 先读一次，缺 refbin 时在合成前就报清楚
+        RefFeatureStore.load(ctx, emo) ?: error(tr("读取参考特征失败：ref_{0}.refbin", emo))
 
-        val ref = RefFeatureStore.load(ctx, emo)
-            ?: error(tr("读取参考特征失败：ref_{0}.refbin", emo))
-        val refText = RefFeatureStore.REF_TEXTS[emo] ?: ""
-
-        // 数字规范化 + 切句：长文本分段合成，段间插停顿（TtsText 与以后的 Ming 后端共用）
-        val segs = TtsText.split(TtsText.normalize(text), maxUnits = 50)
+        // 数字规范化 + 切句：长文本分段合成，段间插停顿
+        val segs = TtsText.split(TtsText.normalize(text), maxUnits = be!!.maxSegmentUnits)
             .filter { seg -> seg.text.any { it in '\u4e00'..'\u9fff' } }
         if (segs.isEmpty()) {
             error(tr("文本里没有可读的汉字。端侧 G2P 只支持中文，英文和 emoji 会被丢掉 —— 请改成中文再合成。"))
         }
         val n = segs.size
-        sb.append(tr("分 {0} 段合成\n", n))
-        L.i("tts> 分 $n 段：" + segs.joinToString(" | ") { it.text })
+        val st0 = _state.value
+        val baseSeed = TtsSeed.base(st0.ts.seedLocked, st0.ts.seed)
+        sb.append(tr("分 {0} 段合成\n", n)).append(tr("种子 {0}\n", baseSeed))
+        L.i("tts> 分 $n 段，种子 $baseSeed：" + segs.joinToString(" | ") { it.text })
 
+        val sr = be.sampleRate
         val pieces = ArrayList<FloatArray>(n * 2)
-        var g2pMs = 0L; var bertMs = 0L; var encMs = 0L; var preMs = 0L; var arMs = 0L; var vitsMs = 0L; var steps = 0
+        val stageMs = LinkedHashMap<String, Long>()
+        var steps = 0
+        var hits = 0
         val tAr = System.currentTimeMillis()
         for ((k, seg) in segs.withIndex()) {
             val segTag = if (n > 1) tr("第 {0}/{1} 段，", k + 1, n) else ""
             val p0 = 0.3f + 0.65f * k / n
             val span = 0.65f / n
-            _state.value = _state.value.copy(ttsStage = tr("推理中（{0}AR 循环）…", segTag), ttsProgress = p0)
-            // ⚠️ onStep 必须传：AR 循环在真机上要跑几十秒到两分钟，
-            // 不回调的话进度条会一直停在一个值上，用户看到的就是「点下去没反应」，
-            // 很容易被当成「卡死 / 合成失败 / 闪退」。
-            val (audio, tm) = e!!.synthesize(
-                text = seg.text,
-                refText = refText,
-                ref = ref.feat,
-                temperature = _state.value.ttsTemperature,
-                topK = _state.value.ttsTopK,
-                topP = _state.value.ttsTopP,
-                repetition = _state.value.ttsRepetition,
-                minSteps = 45,
-                onStep = { step ->
+            val req = TtsRequest(
+                text = seg.text, voice = emo, seed = TtsSeed.forSegment(baseSeed, k),
+                temperature = st0.ttsTemperature, topK = st0.ttsTopK,
+                topP = st0.ttsTopP, repetition = st0.ttsRepetition,
+            )
+            val key = req.cacheKey(be.id)
+            val cached = ttsCache.get(key)
+            if (cached != null) {
+                hits++
+                pieces.add(cached)
+                if (n > 1) sb.append(tr("段 {0}：复用缓存\n", k + 1))
+            } else {
+                _state.value = _state.value.copy(ttsStage = tr("推理中（{0}AR 循环）…", segTag), ttsProgress = p0)
+                // ⚠️ onStep 必须传：AR 循环在真机上要跑几十秒到两分钟，
+                // 不回调的话进度条会一直停在一个值上，用户看到的就是「点下去没反应」，
+                // 很容易被当成「卡死 / 合成失败 / 闪退」。
+                val r = be.synthesize(req) { step ->
                     // AR 长度未知，用「已跑步数」做渐进式进度（本段最多推进到 90%）
                     val p = p0 + span * (0.9f * (1f - kotlin.math.exp(-step / 60f)))
                     // 每 10 步打一条日志：UI 看不到进度条时，靠 logcat 也能确认「活着在跑」
@@ -6509,24 +6551,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         ttsProgress = p,
                         ttsArSteps = steps + step,
                     )
-                },
-            )
-            pieces.add(audio)
-            if (seg.pauseAfterMs > 0) pieces.add(FloatArray(TtsEngine.SAMPLE_RATE * seg.pauseAfterMs / 1000))
-            g2pMs += tm.g2pMs; bertMs += tm.bertMs; encMs += tm.encoderMs; preMs += tm.prefillMs
-            arMs += tm.arMs; vitsMs += tm.vitsMs; steps += tm.arSteps
-            if (n > 1) sb.append(tr("段 {0}：{1} 步，{2} ms\n", k + 1, tm.arSteps, tm.totalMs))
+                }
+                ttsCache.put(key, r.audio)
+                pieces.add(r.audio)
+                for ((name, ms) in r.stageMs) stageMs[name] = (stageMs[name] ?: 0L) + ms
+                steps += r.steps
+                if (n > 1) sb.append(tr("段 {0}：{1} 步，{2} ms\n", k + 1, r.steps, r.totalMs))
+            }
+            if (seg.pauseAfterMs > 0) pieces.add(FloatArray(sr * seg.pauseAfterMs / 1000))
         }
         val audio = FloatArray(pieces.sumOf { it.size })
         run { var o = 0; for (p in pieces) { System.arraycopy(p, 0, audio, o, p.size); o += p.size } }
+        val arMs = stageMs["AR"] ?: 0L
         val msPerStep = if (steps == 0) 0.0 else arMs.toDouble() / steps
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(lastSeed = baseSeed, lastCacheHits = hits))
 
-        sb.append("G2P %d ms\n".format(g2pMs))
-        sb.append("BERT %d ms\n".format(bertMs))
-        sb.append("encoder %d ms\n".format(encMs))
-        sb.append("prefill %d ms\n".format(preMs))
-        sb.append(tr("AR %d 步 %.1f ms/帧 共 %d ms\n").format(steps, msPerStep, arMs))
-        sb.append("vits %d ms\n".format(vitsMs))
+        for ((name, ms) in stageMs) {
+            if (name == "AR") sb.append(tr("AR %d 步 %.1f ms/帧 共 %d ms\n").format(steps, msPerStep, ms))
+            else sb.append("%s %d ms\n".format(name, ms))
+        }
+        if (hits > 0) sb.append(tr("复用缓存 {0} 段\n", hits))
         sb.append(tr("合计 %d ms\n").format(System.currentTimeMillis() - tAr))
 
         // 归一化防削波，再落盘
@@ -6549,7 +6593,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // saveLocalWav 内部还会再做一次归一化（preprocess16k），
         // 这里传 normalize=false 自己控制增益，否则二次缩放会掩盖真实 rms。
         val f = AudioIo.saveLocalWav(
-            ctx, audio, TtsEngine.SAMPLE_RATE, "tts", "tts_${emo}_$stamp",
+            ctx, audio, sr, "tts", "tts_${emo}_$stamp",
             normalize = false,
         )
         sb.append(tr("输出 ")).append(f.absolutePath).append('\n')
@@ -6558,7 +6602,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         sb.append(tr("墙钟 %d ms").format(totalMs))
 
         return f to SynthInfo(
-            seconds = audio.size.toFloat() / TtsEngine.SAMPLE_RATE,
+            seconds = audio.size.toFloat() / sr,
             totalMs = totalMs, steps = steps, msPerStep = msPerStep,
             rms = rms, log = sb.toString(),
         )

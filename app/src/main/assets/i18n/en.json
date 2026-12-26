@@ -3376,5 +3376,13 @@
   "第 {0}/{1} 段，": "segment {0}/{1}, ",
   "推理中（{0}AR 循环）…": "Inferring ({0}AR loop)…",
   "推理中（{0}AR 第 %d 步，%.0f 秒）…": "Inferring ({0}AR step %d, %.0f s)…",
-  "段 {0}：{1} 步，{2} ms\n": "Segment {0}: {1} steps, {2} ms\n"
+  "段 {0}：{1} 步，{2} ms\n": "Segment {0}: {1} steps, {2} ms\n",
+  "种子 {0}\n": "Seed {0}\n",
+  "段 {0}：复用缓存\n": "Segment {0}: reused from cache\n",
+  "复用缓存 {0} 段\n": "{0} segments reused from cache\n",
+  "锁定种子": "Lock seed",
+  "固定用 {0}：同样的文字和参数会读得一样，改了一句时其余句子直接复用": "Always uses {0}: the same text and settings read the same way, and unchanged sentences are reused when you edit one",
+  "每次随机，上次用的是 {0}": "Random each time; last used {0}",
+  "每次随机；合成一次后可以锁定喜欢的读法": "Random each time; after a run you can lock a reading you like",
+  "锁定上次的种子（{0}）": "Lock last seed ({0})"
 }

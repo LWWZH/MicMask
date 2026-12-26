@@ -242,6 +242,19 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
                 LabeledSlider("Top-K", "${st.ttsTopK}", tr("每步只从概率最高的 K 个里挑"), st.ttsTopK.toFloat(), 1f..50f, 48) { vm.setTtsTopK(it.roundToInt()) }
                 LabeledSlider("Top-P", "%.2f".format(st.ttsTopP), tr("和 Top-K 一起控制随机程度"), st.ttsTopP, 0.1f..1f, 17) { vm.setTtsTopP(it) }
                 LabeledSlider(tr("重复惩罚"), "%.2f".format(st.ttsRepetition), tr("越大越不容易拖音、重复吐字"), st.ttsRepetition, 1f..2f, 19) { vm.setTtsRepetition(it) }
+                SwitchPreference(checked = st.ts.seedLocked, onCheckedChange = { vm.setTtsSeedLocked(it) },
+                    enabled = st.ts.seedLocked || st.ts.seed >= 0 || st.ts.lastSeed >= 0,
+                    title = tr("锁定种子"),
+                    summary = when {
+                        st.ts.seedLocked -> tr("固定用 {0}：同样的文字和参数会读得一样，改了一句时其余句子直接复用", st.ts.seed)
+                        st.ts.lastSeed >= 0 -> tr("每次随机，上次用的是 {0}", st.ts.lastSeed)
+                        else -> tr("每次随机；合成一次后可以锁定喜欢的读法")
+                    })
+                if (st.ts.lastSeed >= 0 && !(st.ts.seedLocked && st.ts.seed == st.ts.lastSeed)) {
+                    Text(tr("锁定上次的种子（{0}）", st.ts.lastSeed), Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(10.dp))
+                        .clickable { vm.reuseLastTtsSeed() }.padding(vertical = 6.dp, horizontal = 4.dp),
+                        fontSize = 14.sp, color = MiuixTheme.colorScheme.primary)
+                }
             }
         }
         Text(tr("恢复默认参数"), Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(10.dp))

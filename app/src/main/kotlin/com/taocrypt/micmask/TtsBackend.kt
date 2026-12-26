@@ -1,0 +1,117 @@
+package com.taocrypt.micmask
+
+import java.io.File
+
+/**
+ * 文字转语音后端。界面编排（规范化、切句、停顿、种子、缓存、落盘）只认这个接口，
+ * 现在只有 [GsvBackend]；路线上的 Ming-3.0-tts 离线后端以后按同一接口接入。
+ *
+ * 约定：[synthesize] 每次只合成一段（[TtsText.split] 切好的），返回 [sampleRate] 的单声道 PCM。
+ */
+interface TtsBackend {
+    /** 稳定 id，进缓存 key 和日志 */
+    val id: String
+    val sampleRate: Int
+    /** 每段最多可读字符数，交给 [TtsText.split] */
+    val maxSegmentUnits: Int
+    val loaded: Boolean
+
+    /** 加载模型，返回给日志看的说明；失败时 [loaded] 仍为 false */
+    fun load(threads: Int): String
+    fun synthesize(req: TtsRequest, onStep: ((Int) -> Unit)?): TtsSegmentResult
+    fun close()
+}
+
+/** 一段合成请求。[voice] 由后端解释：GSV 是语气 key（calm/joy…）。 */
+data class TtsRequest(
+    val text: String,
+    val voice: String,
+    val seed: Long,
+    val temperature: Float,
+    val topK: Int,
+    val topP: Float,
+    val repetition: Float,
+) {
+    /** 同一后端下决定输出的全部输入 */
+    fun cacheKey(backend: String): String =
+        "$backend|$voice|$seed|$temperature|$topK|$topP|$repetition|$text"
+}
+
+class TtsSegmentResult(
+    val audio: FloatArray,
+    val steps: Int,
+    /** 分阶段耗时（毫秒），名字随后端；累计后写进日志 */
+    val stageMs: LinkedHashMap<String, Long>,
+    val totalMs: Long,
+)
+
+/** GPT-SoVITS v2ProPlus（端侧 ONNX）。参考特征来自 refbin，按语气取。 */
+class GsvBackend(private val dir: File, private val refs: (String) -> Pair<TtsEngine.RefFeatures, String>?) : TtsBackend {
+    override val id = "gsv"
+    override val sampleRate = TtsEngine.SAMPLE_RATE
+    override val maxSegmentUnits = 50
+
+    private var engine: TtsEngine? = null
+    override val loaded: Boolean get() = engine?.loaded == true
+
+    override fun load(threads: Int): String {
+        engine?.close()
+        val e = TtsEngine(dir, dir)
+        val info = e.load(threads)
+        if (!e.loaded) { e.close(); engine = null } else engine = e
+        return info
+    }
+
+    override fun synthesize(req: TtsRequest, onStep: ((Int) -> Unit)?): TtsSegmentResult {
+        val e = engine ?: error(tr("未加载"))
+        val (ref, refText) = refs(req.voice) ?: error(tr("读取参考特征失败：ref_{0}.refbin", req.voice))
+        val (audio, tm) = e.synthesize(
+            text = req.text, refText = refText, ref = ref,
+            temperature = req.temperature, topK = req.topK, topP = req.topP,
+            repetition = req.repetition, minSteps = 45,
+            seed = req.seed, noiseSeed = req.seed, onStep = onStep,
+        )
+        val st = linkedMapOf(
+            "G2P" to tm.g2pMs, "BERT" to tm.bertMs, "encoder" to tm.encoderMs,
+            "prefill" to tm.prefillMs, "AR" to tm.arMs, "vits" to tm.vitsMs,
+        )
+        return TtsSegmentResult(audio, tm.arSteps, st, tm.totalMs)
+    }
+
+    override fun close() { engine?.close(); engine = null }
+}
+
+/**
+ * 已合成片段的内存缓存（LRU，按样本数计容量）。同一文本、语气、参数、种子再合成时直接复用，
+ * 主要用在锁定种子后只改了其中一句的长文本：没改的段不用重跑。
+ */
+class TtsPcmCache(private val maxSamples: Int = DEFAULT_MAX_SAMPLES) {
+    companion object {
+        /** 24 MiB 的 float，32 kHz 下约 3 分钟 */
+        const val DEFAULT_MAX_SAMPLES = 24 * 1024 * 1024 / 4
+    }
+
+    private val map = object : LinkedHashMap<String, FloatArray>(16, 0.75f, true) {}
+    private var total = 0
+
+    @Synchronized fun get(key: String): FloatArray? = map[key]?.copyOf()
+
+    @Synchronized fun put(key: String, pcm: FloatArray) {
+        if (pcm.size > maxSamples) return
+        map.remove(key)?.let { total -= it.size }
+        map[key] = pcm.copyOf(); total += pcm.size
+        val it = map.entries.iterator()
+        while (total > maxSamples && it.hasNext()) { total -= it.next().value.size; it.remove() }
+    }
+
+    @Synchronized fun clear() { map.clear(); total = 0 }
+    @Synchronized fun size(): Int = map.size
+}
+
+/** 种子：锁定时用 [locked] 值，否则每次合成随机取一个，结果里显示出来便于复用。第 k 段用 base + k。 */
+object TtsSeed {
+    fun base(locked: Boolean, value: Long, rnd: java.util.Random = java.util.Random()): Long =
+        if (locked && value >= 0) value else (rnd.nextInt(Int.MAX_VALUE).toLong())
+
+    fun forSegment(base: Long, k: Int): Long = base + k
+}
