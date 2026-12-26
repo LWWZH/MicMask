@@ -474,6 +474,8 @@ private fun MingVoiceCard(st: UiState, vm: MainViewModel) {
     SmallTitle(tr("Ming 音色"))
     Card(Modifier.fillMaxWidth().padding(Pad2)) {
         Column(Modifier.padding(vertical = 8.dp)) {
+            if (com.taocrypt.micmask.MingNpu.supported()) SwitchPreference(checked = t.mingNpu, onCheckedChange = { vm.setMingNpu(it) },
+                title = tr("用骁龙 NPU 加速（实验）"), summary = tr("每帧最耗时的 flow 部分放到 NPU；首次要准备约半分钟，校验不过自动用 CPU"))
             t.mingVoices.forEach { v ->
                 val sel = v == t.mingVoice
                 Row(Modifier.fillMaxWidth().clickable(enabled = !sel && !st.ttsBusy) { vm.setMingVoice(v) }.padding(horizontal = 16.dp, vertical = 10.dp),

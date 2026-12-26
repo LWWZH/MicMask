@@ -27,6 +27,8 @@ object TtsHub {
         val remote: TtsRemoteConfig = TtsRemoteConfig(),
         /** Ming 音色名（[MingVoices]） */
         val mingVoice: String = MingVoices.BUILTIN,
+        /** Ming 的 flow_head 走骁龙 NPU（实验） */
+        val mingNpu: Boolean = false,
     ) {
         companion object {
             fun fromPrefs(ctx: Context): Opts {
@@ -39,6 +41,7 @@ object TtsHub {
                     topP = p.getFloat("ttsTopP", 1.0f), repetition = p.getFloat("ttsRepetition", 1.35f),
                     remote = TtsRemoteConfig.fromJson(p.getString("ttsRemote", null)),
                     mingVoice = p.getString("ttsMingVoice", MingVoices.BUILTIN) ?: MingVoices.BUILTIN,
+                    mingNpu = p.getBoolean("ttsMingNpu", false),
                 )
             }
         }
@@ -60,10 +63,10 @@ object TtsHub {
 
     @Volatile var busy = false; private set
 
-    private fun keyOf(o: Opts) = when (o.backend) { REMOTE -> REMOTE + o.remote.toJson(); else -> o.backend }
+    private fun keyOf(o: Opts) = when (o.backend) { REMOTE -> REMOTE + o.remote.toJson(); MING -> MING + (if (o.mingNpu) ":npu" else ""); else -> o.backend }
 
     private fun create(ctx: Context, o: Opts): TtsBackend = when (o.backend) {
-        MING -> MingBackend(ctx)
+        MING -> MingBackend(ctx, o.mingNpu)
         REMOTE -> RemoteBackend(o.remote)
         else -> GsvBackend(TtsAssetStore.dir(ctx)) { v -> RefFeatureStore.load(ctx, v)?.let { it.feat to (RefFeatureStore.REF_TEXTS[v] ?: "") } }
     }

@@ -20,7 +20,7 @@ import java.nio.ByteOrder
  * 音色：内置一个（上游参考音频 lingguang.wav 算出的 voice_lingguang.bin，MIT），建音色（路线第 7 步）以后加。
  * 每段 ≤140 帧（约 11 s），中文按约 4 字/秒留余量取 40 字一段。
  */
-class MingBackend(private val ctx: Context) : TtsBackend {
+class MingBackend(private val ctx: Context, private val npu: Boolean = false) : TtsBackend {
     companion object {
         const val VOICE_DEFAULT = "lingguang"
         const val REF_TEXT_DEFAULT = "诶，你今天有空吗？我们能不能聊聊这件事啊？"
@@ -49,7 +49,12 @@ class MingBackend(private val ctx: Context) : TtsBackend {
         val e = MingEngine(dir)
         val info = runCatching { e.load(threads) }.getOrElse { e.close(); return "Ming 加载失败：${it.message}" }
         engine = e
-        return "tokenizer ${tTok}ms; $info"
+        var npuInfo = ""
+        if (npu) {
+            val o = runCatching { MingNpu.open(ctx, e.flowCpu!!) }.onFailure { L.e("Ming NPU 打开失败", it) }.getOrNull()
+            if (o != null) { e.flowNpu = o.session; npuSession = o.session; npuInfo = "; " + o.desc } else npuInfo = "; NPU 不可用，flow 用 CPU"
+        }
+        return "tokenizer ${tTok}ms; $info$npuInfo"
     }
 
     override fun synthesize(req: TtsRequest, onStep: ((Int) -> Unit)?): TtsSegmentResult {
@@ -68,7 +73,13 @@ class MingBackend(private val ctx: Context) : TtsBackend {
         return TtsSegmentResult(wav, tm.frames, st, System.currentTimeMillis() - t0)
     }
 
+    private var npuSession: ai.onnxruntime.OrtSession? = null
+    /** flow 实际在 NPU 上 */
+    val onNpu get() = npuSession != null
+
     override fun close() {
+        engine?.flowNpu = null
+        runCatching { npuSession?.close() }; npuSession = null
         engine?.close(); engine = null; tok = null; voice = null
     }
 }

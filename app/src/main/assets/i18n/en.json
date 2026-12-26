@@ -3484,5 +3484,11 @@
   "新建 Ming 音色": "New Ming voice",
   "填参考音频里说的原话，越准越像": "Enter the exact words of the reference audio; the more accurate, the closer the voice",
   "建立": "Create",
-  "删除音色「{0}」": "Delete voice \"{0}\""
+  "删除音色「{0}」": "Delete voice \"{0}\"",
+  "首次为 NPU 准备 Ming 模型（只需一次）…": "Preparing the Ming model for the NPU (first time only)…",
+  "自测：Ming NPU…": "Self-test: Ming NPU…",
+  "（NPU 未生效）": " (NPU not used)",
+  "Ming NPU：失败 {0}\n": "Ming NPU: failed {0}\n",
+  "用骁龙 NPU 加速（实验）": "Snapdragon NPU acceleration (experimental)",
+  "每帧最耗时的 flow 部分放到 NPU；首次要准备约半分钟，校验不过自动用 CPU": "Runs the per-frame flow step, the slowest part, on the NPU; first setup takes about half a minute, falls back to CPU if verification fails"
 }

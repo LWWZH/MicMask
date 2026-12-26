@@ -31,7 +31,7 @@ object TtsSelfTest {
         val sum = StringBuilder()
         val backends = JSONArray()
         for (id in listOf(TtsHub.GSV, TtsHub.MING, TtsHub.REMOTE)) {
-            val o = base.copy(backend = id, seedLocked = true, seed = SEED)
+            val o = base.copy(backend = id, seedLocked = true, seed = SEED, mingNpu = false)
             val j = JSONObject().put("backend", id)
             val why = TtsHub.unavailable(ctx, o)
             if (why != null) { j.put("skipped", why); backends.put(j); sum.append("$id：跳过（$why）\n"); continue }
@@ -71,6 +71,24 @@ object TtsSelfTest {
         }
         TtsHub.release()
         root.put("backends", backends)
+
+        // Ming + 骁龙 NPU：开 / 关各跑一次短中文对比
+        if (MingAssetStore.ready(ctx) && MingNpu.unavailable(ctx) == null) {
+            onLine(tr("自测：Ming NPU…"))
+            val c = JSONObject()
+            runCatching {
+                TtsHub.release(); TtsHub.cache.clear()
+                val t0 = System.currentTimeMillis()
+                val r = TtsHub.synthesize(ctx, ZH_SHORT, base.copy(backend = TtsHub.MING, mingNpu = true, seedLocked = true, seed = SEED))
+                val sec = r.audio.size.toDouble() / r.sampleRate
+                c.put("wall_ms", System.currentTimeMillis() - t0).put("rtf", r.synthMs / 1000.0 / sec).put("stage_ms", JSONObject(r.stageMs as Map<*, *>))
+                    .put("log", r.log).put("on_npu", r.log.contains("骁龙 NPU"))
+                File(outDir, "ming_npu_zh_short.wav").writeBytes(WavBytes.encode16(peakNorm(r.audio), r.sampleRate))
+                sum.append("Ming NPU zh_short：RTF %.2f%s\n".format(r.synthMs / 1000.0 / sec, if (r.log.contains("骁龙 NPU")) "" else tr("（NPU 未生效）")))
+                TtsHub.release()
+            }.onFailure { c.put("error", it.message); sum.append(tr("Ming NPU：失败 {0}\n", it.message)) }
+            root.put("ming_npu", c)
+        }
 
         // Ming 建音色：用 debug 包里的上游参考音频 lingguang.wav 建一个，和 Python 预算的内置音色比说话人向量，再用它合成一句
         if (MingAssetStore.ready(ctx) && MingAssetStore.cloneReady(ctx) && runCatching { ctx.assets.open("ming_bench/lingguang.wav").close() }.isSuccess) {

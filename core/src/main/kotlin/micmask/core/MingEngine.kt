@@ -69,6 +69,11 @@ class MingEngine(private val dir: File) {
 
     val loaded get() = decode != null && flow != null && agg != null && vocoder != null
 
+    /** NPU 上的 flow_head（同输入输出，由 App 侧 MingNpu 打开并校验）；为 null 时用 CPU 的 4 位图。调用方负责关闭。 */
+    @Volatile var flowNpu: OrtSession? = null
+    /** CPU 的 flow_head，供 NPU 校验对比 */
+    val flowCpu: OrtSession? get() = flow
+
     fun missing(): List<String> = FILES.filter { !File(dir, it).isFile }
 
     fun load(threads: Int = 4): String {
@@ -123,7 +128,7 @@ class MingEngine(private val dir: File) {
         check(loaded) { "Ming 未加载" }
         val t = Timings(); val tAll = System.currentTimeMillis()
         val rng = Random(seed)
-        val dec = decode!!; val fl = flow!!; val ag = agg!!
+        val dec = decode!!; val fl = flowNpu ?: flow!!; val ag = agg!!
 
         // 1. 嵌入：token → 说话人槽 → 参考 latent 槽
         var t0 = System.currentTimeMillis()

@@ -49,6 +49,7 @@ data class TtsUi(
     val mingVoice: String = "lingguang",
     val mingCloneReady: Boolean = false,
     val mingCloneBusy: String = "",
+    val mingNpu: Boolean = false,
 )
 
 data class FileVcUi(
@@ -711,7 +712,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 remote = TtsRemoteConfig.fromJson(prefs.getString("ttsRemote", null)),
                 httpOn = prefs.getBoolean("ttsHttpOn", false), httpPort = prefs.getInt("ttsHttpPort", TtsHttpServer.DEFAULT_PORT),
                 httpLan = prefs.getBoolean("ttsHttpLan", false), httpToken = prefs.getString("ttsHttpToken", "") ?: "",
-                mingVoice = prefs.getString("ttsMingVoice", MingVoices.BUILTIN) ?: MingVoices.BUILTIN),
+                mingVoice = prefs.getString("ttsMingVoice", MingVoices.BUILTIN) ?: MingVoices.BUILTIN,
+                mingNpu = prefs.getBoolean("ttsMingNpu", false)),
             qqAutoSend = prefs.getBoolean("qqAutoSend", false),
             // 默认外放：耳机通路已实测证伪（耳机麦收不到喇叭声）
             qqHeadsetMode = prefs.getBoolean("qqHeadsetMode", false),).let { __u -> __u.copy(fv = __u.fv.copy(fileSvcSel = prefs.getString(SvcModels.PREF_SEL, null),
@@ -6336,6 +6338,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             mingVoice = _state.value.ts.mingVoice.takeIf { it in voices } ?: MingVoices.BUILTIN))
     }
 
+    fun setMingNpu(v: Boolean) {
+        prefs.edit().putBoolean("ttsMingNpu", v).apply()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(mingNpu = v))
+        if (v) MingNpu.unavailable(ctx)?.let { _state.value = _state.value.copy(toast = it) }
+    }
+
     fun setMingVoice(name: String) {
         prefs.edit().putString("ttsMingVoice", name).apply()
         _state.value = _state.value.copy(ts = _state.value.ts.copy(mingVoice = name))
@@ -6622,7 +6630,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return TtsHub.Opts(
             backend = s.ts.backend, voice = s.ttsEmotion, seedLocked = s.ts.seedLocked, seed = s.ts.seed,
             temperature = s.ttsTemperature, topK = s.ttsTopK, topP = s.ttsTopP, repetition = s.ttsRepetition,
-            remote = s.ts.remote, mingVoice = s.ts.mingVoice,
+            remote = s.ts.remote, mingVoice = s.ts.mingVoice, mingNpu = s.ts.mingNpu,
         )
     }
 
