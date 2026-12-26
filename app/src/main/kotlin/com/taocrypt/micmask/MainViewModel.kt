@@ -743,6 +743,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { runCatching { ModelStore.cleanupSentenceOnce(ctx) }.onFailure { L.e("升级清理句级模型", it) } }
         loopTestIfRequested()
         ttsAutoRunIfRequested()
+        if (MingBench.requested(ctx)) viewModelScope.launch(Dispatchers.Default) { MingBench.run(ctx) }
         viewModelScope.launch {
             recorder.state.collect { r ->
                 _state.value = _state.value.copy(
