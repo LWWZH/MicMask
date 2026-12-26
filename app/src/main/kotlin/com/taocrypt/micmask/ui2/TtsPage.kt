@@ -174,6 +174,7 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
             }
         }
         if (st.ts.backend == com.taocrypt.micmask.TtsHub.REMOTE) RemoteConfigCard(st, vm)
+        if (st.ts.backend == com.taocrypt.micmask.TtsHub.MING && st.ts.mingReady) MingVoiceCard(st, vm)
 
         // ---- 模型状态 ----
         val dl = st.dlId == "tts"
@@ -457,6 +458,67 @@ private fun ExternalApiCard(st: UiState, vm: MainViewModel) {
             Spacer(Modifier.height(8.dp))
             TextButton(if (t.selfTestRunning) tr("自测中…") else tr("开始自测"), onClick = { vm.runTtsSelfTest() },
                 enabled = !t.selfTestRunning && !st.ttsBusy, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
+        }
+    }
+}
+
+@Composable
+private fun MingVoiceCard(st: UiState, vm: MainViewModel) {
+    val t = st.ts
+    var newOpen by remember { mutableStateOf(false) }
+    var pickUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var name by remember { mutableStateOf("") }
+    var refText by remember { mutableStateOf("") }
+    var delName by remember { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) { pickUri = u; newOpen = true } }
+    SmallTitle(tr("Ming 音色"))
+    Card(Modifier.fillMaxWidth().padding(Pad2)) {
+        Column(Modifier.padding(vertical = 8.dp)) {
+            t.mingVoices.forEach { v ->
+                val sel = v == t.mingVoice
+                Row(Modifier.fillMaxWidth().clickable(enabled = !sel && !st.ttsBusy) { vm.setMingVoice(v) }.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text((if (sel) "● " else "○ ") + if (v == com.taocrypt.micmask.MingVoices.BUILTIN) tr("内置（灵光）") else v,
+                        Modifier.weight(1f), fontSize = 15.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal)
+                    if (v != com.taocrypt.micmask.MingVoices.BUILTIN) IconButton(onClick = { delName = v }) { Icon(MiuixIcons.Delete, tr("删除"), tint = Color(0xFFE5484D)) }
+                }
+            }
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                if (t.mingCloneBusy.isNotEmpty()) Text(t.mingCloneBusy, fontSize = 13.sp, color = MiuixTheme.colorScheme.primary)
+                if (st.dlId == "ming_clone") {
+                    LinearProgressIndicator(progress = st.dlProgress)
+                    Text("%.0f%%  %s".format(st.dlProgress * 100, st.dlName), fontSize = 12.sp, color = Dim)
+                }
+                Text(if (t.mingCloneReady) tr("用一段 3–10 秒的清晰人声建音色，需要填它说的原话。")
+                     else tr("建音色另需下载约 {0} MB 模型。", "%.0f".format(com.taocrypt.micmask.MingAssetStore.CLONE_BYTES / 1048576.0)),
+                    Modifier.padding(top = 4.dp), fontSize = 12.sp, color = Dim)
+                Spacer(Modifier.height(8.dp))
+                if (t.mingCloneReady) TextButton(tr("新建音色"), onClick = { picker.launch(arrayOf("audio/*")) }, enabled = t.mingCloneBusy.isEmpty() && !st.ttsBusy,
+                    modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
+                else TextButton(if (st.dlId == "ming_clone") tr("下载中…") else tr("下载建音色模型"), onClick = { vm.downloadMingClone() }, enabled = st.dlId == null,
+                    modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
+            }
+        }
+    }
+    if (newOpen && pickUri != null) {
+        top.yukonga.miuix.kmp.window.WindowDialog(show = true, title = tr("新建 Ming 音色"), summary = tr("填参考音频里说的原话，越准越像"), onDismissRequest = { newOpen = false }) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                top.yukonga.miuix.kmp.basic.TextField(value = name, onValueChange = { name = it.take(32) }, label = tr("名称"), singleLine = true)
+                top.yukonga.miuix.kmp.basic.TextField(value = refText, onValueChange = { refText = it.take(200) }, label = tr("参考音频的文字"))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(tr("取消"), onClick = { newOpen = false }, modifier = Modifier.weight(1f))
+                    TextButton(tr("建立"), onClick = { vm.createMingVoice(pickUri!!, name.ifBlank { "voice" }, refText); newOpen = false; name = ""; refText = "" },
+                        enabled = refText.isNotBlank(), modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+                }
+            }
+        }
+    }
+    delName?.let { n ->
+        top.yukonga.miuix.kmp.window.WindowDialog(show = true, title = tr("删除音色「{0}」", n), onDismissRequest = { delName = null }) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(tr("取消"), onClick = { delName = null }, modifier = Modifier.weight(1f))
+                TextButton(tr("删除"), onClick = { vm.deleteMingVoice(n); delName = null }, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+            }
         }
     }
 }

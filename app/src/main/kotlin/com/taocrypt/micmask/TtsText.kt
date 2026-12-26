@@ -179,7 +179,7 @@ object TtsText {
     /** 汉字占可读字符一半以上（含）：按中文处理（数字读成汉字） */
     fun mostlyChinese(s: String): Boolean {
         val cjk = s.count { it in '\u4e00'..'\u9fff' }
-        val words = tokens(s).count { it.second == 2 }
+        val words = tokens(s).count { it.second == 2 && it.first.any { c -> c.isLetter() } }
         return cjk > 0 && cjk >= words * 2
     }
 

@@ -36,6 +36,13 @@ object MingAssetStore {
     )
     val TOTAL_BYTES: Long get() = MODELS.sumOf { it.size }
 
+    /** 建音色另需（约 495 MB）：audio_encoder 把参考音频编成潜变量，speaker_projection 把 CAM++ 声纹投到 896 维。CAM++ 本身复用声纹模型（[Voiceprint]，同一文件，沙盒对拍 cos 0.99999994）。 */
+    val CLONE = listOf(
+        Spec("audio_encoder.onnx", 493_727_722L, "043cae457ed1631792c2654635cfbf1650df2464dc747885fc93b0b4e18b2b21"),
+        Spec("speaker_projection.onnx", 692_162L, "22fec4117cb5841603cb6830f4b71d19de0f80d719faf828d6e6a247245442e9"),
+    )
+    val CLONE_BYTES: Long get() = CLONE.sumOf { it.size } + com.taocrypt.micmask.SpeakerEmbedder.SIZE
+
     /** 镜像根地址（同一 revision）；下载前测速排序 */
     val MIRRORS = listOf(
         "https://hf-mirror.com",
@@ -57,7 +64,7 @@ object MingAssetStore {
     private fun ok(d: File, s: Spec) = File(d, s.file).length() == s.size
     fun missing(ctx: Context): List<Spec> = dir(ctx).let { d -> MODELS.filter { !ok(d, it) } }
     fun ready(ctx: Context) = missing(ctx).isEmpty()
-    fun bytes(ctx: Context): Long = listOf(externalDir(ctx), internalDir(ctx)).sumOf { d -> MODELS.sumOf { File(d, it.file).takeIf { f -> f.isFile }?.length() ?: 0L } }
+    fun bytes(ctx: Context): Long = listOf(externalDir(ctx), internalDir(ctx)).sumOf { d -> (MODELS + CLONE).sumOf { File(d, it.file).takeIf { f -> f.isFile }?.length() ?: 0L } }
 
     /**
      * 下载缺的文件。先测速给镜像排序，每个文件按这个顺序试（失败自动换下一个）。
@@ -83,10 +90,26 @@ object MingAssetStore {
         progress(1f, "")
     }
 
+    fun cloneReady(ctx: Context) = dir(ctx).let { d -> CLONE.all { ok(d, it) } } && Voiceprint.modelReady(ctx)
+
+    /** 下载建音色要的文件（含声纹模型），只下缺的 */
+    fun downloadClone(ctx: Context, progress: (Float, String) -> Unit) {
+        val d = dir(ctx)
+        val order = com.taocrypt.micmask.repo.ModelRepo.rankMirrors(MIRRORS.map { url(it, CLONE[1]) }).map { u -> MIRRORS.first { u.startsWith(it) } }
+        val total = CLONE_BYTES.toFloat(); var before = 0L
+        for (s in CLONE) {
+            if (!ok(d, s)) com.taocrypt.micmask.repo.ModelRepo.downloadDirect(order.map { url(it, s) }, File(d, s.file), s.sha256, s.size) { p ->
+                progress((before + p * s.size) / total, s.file) }
+            before += s.size
+        }
+        if (!Voiceprint.modelReady(ctx)) Voiceprint.download(ctx) { p -> progress((before + p * com.taocrypt.micmask.SpeakerEmbedder.SIZE) / total, com.taocrypt.micmask.SpeakerEmbedder.MODEL) }
+        progress(1f, "")
+    }
+
     /** 两处都删，返回释放的字节数 */
     fun delete(ctx: Context): Long {
         var b = 0L
-        for (d in listOf(externalDir(ctx), internalDir(ctx))) for (s in MODELS) {
+        for (d in listOf(externalDir(ctx), internalDir(ctx))) for (s in MODELS + CLONE) {
             val f = File(d, s.file)
             if (f.isFile) { b += f.length(); f.delete() }
             File(d, s.file + ".part").delete()

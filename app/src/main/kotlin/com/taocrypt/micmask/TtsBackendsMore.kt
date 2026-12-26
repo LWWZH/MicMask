@@ -32,8 +32,11 @@ class MingBackend(private val ctx: Context) : TtsBackend {
 
     private var engine: MingEngine? = null
     private var tok: QwenTokenizer? = null
+    /** 当前音色（按名字缓存一个） */
+    private var voiceName = ""
     private var voice: MingEngine.Voice? = null
-    override val loaded: Boolean get() = engine?.loaded == true && tok != null && voice != null
+    private var refText = REF_TEXT_DEFAULT
+    override val loaded: Boolean get() = engine?.loaded == true && tok != null
 
     override fun load(threads: Int): String {
         close()
@@ -43,7 +46,6 @@ class MingBackend(private val ctx: Context) : TtsBackend {
         val t0 = System.currentTimeMillis()
         tok = QwenTokenizer.load(dir)
         val tTok = System.currentTimeMillis() - t0
-        voice = ctx.assets.open("ming/voice_$VOICE_DEFAULT.bin").use(MingBenchFiles::readVoice)
         val e = MingEngine(dir)
         val info = runCatching { e.load(threads) }.getOrElse { e.close(); return "Ming 加载失败：${it.message}" }
         engine = e
@@ -51,9 +53,14 @@ class MingBackend(private val ctx: Context) : TtsBackend {
     }
 
     override fun synthesize(req: TtsRequest, onStep: ((Int) -> Unit)?): TtsSegmentResult {
-        val e = engine ?: error(tr("未加载")); val t = tok!!; val v = voice!!
+        val e = engine ?: error(tr("未加载")); val t = tok!!
+        val want = req.voice.ifBlank { VOICE_DEFAULT }
+        if (voice == null || voiceName != want) {
+            val (v, rt) = MingVoices.load(ctx, want); voice = v; refText = rt; voiceName = want
+        }
+        val v = voice!!
         val t0 = System.currentTimeMillis()
-        val p = MingPrompt.build(t, REF_TEXT_DEFAULT, req.text, v.frames)
+        val p = MingPrompt.build(t, refText, req.text, v.frames)
         val tokMs = System.currentTimeMillis() - t0
         val (wav, tm) = e.synthesize(p, v, req.seed, onFrame = onStep)
         val st = linkedMapOf("tokenize" to tokMs, "embed" to tm.embedMs, "prefill" to tm.prefillMs,

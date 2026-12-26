@@ -44,6 +44,11 @@ data class TtsUi(
     /** 最近一次自测报告（给人看） */
     val selfTest: String = "",
     val selfTestRunning: Boolean = false,
+    /** Ming 音色：列表、当前、建音色模型是否就绪、建音色进行中的提示 */
+    val mingVoices: List<String> = listOf("lingguang"),
+    val mingVoice: String = "lingguang",
+    val mingCloneReady: Boolean = false,
+    val mingCloneBusy: String = "",
 )
 
 data class FileVcUi(
@@ -705,7 +710,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 backend = prefs.getString("ttsBackend", TtsHub.GSV) ?: TtsHub.GSV,
                 remote = TtsRemoteConfig.fromJson(prefs.getString("ttsRemote", null)),
                 httpOn = prefs.getBoolean("ttsHttpOn", false), httpPort = prefs.getInt("ttsHttpPort", TtsHttpServer.DEFAULT_PORT),
-                httpLan = prefs.getBoolean("ttsHttpLan", false), httpToken = prefs.getString("ttsHttpToken", "") ?: ""),
+                httpLan = prefs.getBoolean("ttsHttpLan", false), httpToken = prefs.getString("ttsHttpToken", "") ?: "",
+                mingVoice = prefs.getString("ttsMingVoice", MingVoices.BUILTIN) ?: MingVoices.BUILTIN),
             qqAutoSend = prefs.getBoolean("qqAutoSend", false),
             // 默认外放：耳机通路已实测证伪（耳机麦收不到喇叭声）
             qqHeadsetMode = prefs.getBoolean("qqHeadsetMode", false),).let { __u -> __u.copy(fv = __u.fv.copy(fileSvcSel = prefs.getString(SvcModels.PREF_SEL, null),
@@ -6324,7 +6330,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshMing() {
-        _state.value = _state.value.copy(ts = _state.value.ts.copy(mingReady = MingAssetStore.ready(ctx), mingBytes = MingAssetStore.bytes(ctx)))
+        val voices = runCatching { MingVoices.list(ctx).map { it.name } }.getOrDefault(listOf(MingVoices.BUILTIN))
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(mingReady = MingAssetStore.ready(ctx), mingBytes = MingAssetStore.bytes(ctx),
+            mingVoices = voices, mingCloneReady = MingAssetStore.cloneReady(ctx),
+            mingVoice = _state.value.ts.mingVoice.takeIf { it in voices } ?: MingVoices.BUILTIN))
+    }
+
+    fun setMingVoice(name: String) {
+        prefs.edit().putString("ttsMingVoice", name).apply()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(mingVoice = name))
+    }
+
+    /** 下载建音色要的模型（audio_encoder 约 494 MB + speaker_projection + 声纹模型） */
+    fun downloadMingClone() {
+        if (_state.value.dlId != null) return
+        _state.value = _state.value.copy(dlId = "ming_clone", dlProgress = 0f, dlName = tr("测速选镜像…"))
+        com.taocrypt.micmask.repo.DownloadService.start(ctx, tr("Ming 建音色模型"), com.taocrypt.micmask.repo.DownloadNetHint.TOPIC_TTS)
+        viewModelScope.launch {
+            val r = try { withContext(Dispatchers.IO) {
+                runCatching { MingAssetStore.downloadClone(ctx) { p, n -> _state.value = _state.value.copy(dlProgress = p, dlName = n); com.taocrypt.micmask.repo.DownloadService.progress(ctx, p, n) } }
+            } } finally { com.taocrypt.micmask.repo.DownloadService.stop(ctx) }
+            _state.value = _state.value.copy(dlId = null, dlName = "",
+                toast = r.fold({ tr("建音色模型已就绪") }, { L.e("Ming 建音色模型下载失败", it); tr("下载失败：{0}", it.message) }))
+            refreshMing()
+        }
+    }
+
+    fun createMingVoice(uri: Uri, name: String, refText: String) {
+        if (_state.value.ts.mingCloneBusy.isNotEmpty() || _state.value.ttsBusy) return
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(mingCloneBusy = tr("准备…")))
+        viewModelScope.launch(Dispatchers.Default) {
+            val r = runCatching { MingVoices.create(ctx, uri, name, refText) { msg -> _state.value = _state.value.copy(ts = _state.value.ts.copy(mingCloneBusy = msg)) } }
+            TtsHub.cache.clear()
+            _state.value = _state.value.copy(ts = _state.value.ts.copy(mingCloneBusy = ""),
+                toast = r.fold({ tr("音色「{0}」已建好", it) }, { L.e("Ming 建音色失败", it); tr("建音色失败：{0}", it.message) }))
+            r.getOrNull()?.let { withContext(Dispatchers.Main) { refreshMing(); setMingVoice(it) } }
+        }
+    }
+
+    fun deleteMingVoice(name: String) {
+        MingVoices.delete(ctx, name); TtsHub.cache.clear()
+        if (_state.value.ts.mingVoice == name) setMingVoice(MingVoices.BUILTIN)
+        refreshMing()
     }
 
     /** 下载 Ming-3.0-tts-0.5B 离线模型（约 1.04 GB）：先测速给镜像排序，只下缺的，sha256 校验 */
@@ -6575,7 +6622,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return TtsHub.Opts(
             backend = s.ts.backend, voice = s.ttsEmotion, seedLocked = s.ts.seedLocked, seed = s.ts.seed,
             temperature = s.ttsTemperature, topK = s.ttsTopK, topP = s.ttsTopP, repetition = s.ttsRepetition,
-            remote = s.ts.remote,
+            remote = s.ts.remote, mingVoice = s.ts.mingVoice,
         )
     }
 
