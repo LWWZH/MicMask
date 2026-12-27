@@ -63,6 +63,10 @@ object TtsBench {
     private fun state(ctx: Context) = JSONObject().put("thermal", thermal(ctx)).put("headroom", headroom(ctx)).put("battery", battery(ctx))
         .put("time", System.currentTimeMillis())
 
+    /** 错误连同 cause 链一起记：外层常是 NoClassDefFoundError 之类只有类名的壳，根本原因在最深处 */
+    private fun errText(e: Throwable): String = generateSequence(e) { it.cause?.takeIf { c -> c !== it } }
+        .joinToString(" <- ") { t -> t.message?.takeIf { it.isNotBlank() }?.let { "${t.javaClass.simpleName}: $it" } ?: t.javaClass.simpleName }
+
     private fun resetPeak(): Boolean = runCatching { File("/proc/self/clear_refs").writeText("5"); true }.getOrDefault(false)
     private fun peak() = micmask.core.MingEngine.peakRssMiB()
 
@@ -135,7 +139,7 @@ object TtsBench {
                 val mid = runs.sortedBy { it.r.synthMs }[runs.size / 2]
                 File(outDir, "${label}_${c.id}.wav").writeBytes(WavBytes.encode16(peakNorm(mid.r.audio), mid.r.sampleRate))
                 caseJson(c, warm, runs).put("log", mid.r.log)
-            }.getOrElse { e -> L.e("基准 $label ${c.id} 失败", e); JSONObject().put("id", c.id).put("error", e.message ?: e.toString()) }
+            }.getOrElse { e -> L.e("基准 $label ${c.id} 失败", e); JSONObject().put("id", c.id).put("error", errText(e)) }
             arr.put(cj)
             val s = if (cj.has("error")) tr("失败 {0}", cj.optString("error")) else "RTF %.2f，首块 %.1f s，总 %.1f s".format(cj.optDouble("rtf"), cj.optDouble("first_chunk_ms") / 1000, cj.optDouble("synth_ms") / 1000)
             L.i("基准 $label ${c.id}：$s")
@@ -182,7 +186,7 @@ object TtsBench {
                 for (i in mine.spk.indices) { d += mine.spk[i] * ref.spk[i]; x += mine.spk[i] * mine.spk[i]; y += ref.spk[i] * ref.spk[i] }
                 clone.put("ref_audio_s", 3.29).put("frames", mine.frames).put("spk_cos_vs_python", d / Math.sqrt(x * y))
                 mingVoice = name
-            }.onFailure { L.e("基准 Ming 建音色失败", it); clone.put("error", it.message ?: it.toString()) }
+            }.onFailure { L.e("基准 Ming 建音色失败", it); clone.put("error", errText(it)) }
         }
         root.put("ming_clone", clone)
         if (clone.has("encode_ms")) sum.append(tr("Ming 建音色：{0} ms，峰值 {1} MiB\n", clone.optLong("encode_ms"), clone.optLong("peak_vmhwm_mib")))
