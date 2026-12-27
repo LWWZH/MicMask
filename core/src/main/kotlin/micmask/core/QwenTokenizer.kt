@@ -121,11 +121,12 @@ object MingPrompt {
             "<|im_end|>\n", "<|im_start|>assistant\n", "<audio>",
         )
         val ids = ArrayList<Int>()
-        for (p in parts) tok.encode(p).forEach { ids += it }
+        var textPos = 0
+        for ((k, p) in parts.withIndex()) { if (k == 9) textPos = ids.size; tok.encode(p).forEach { ids += it } }
         val spkPos = ids.indexOf(SPEAKER_SLOT) + 1
         check(spkPos > 0) { "提示词里没有说话人占位" }
         val latPos = ids.size
         repeat(voiceFrames) { ids += AUDIO_PATCH }
-        return MingEngine.Prompt(ids.toIntArray(), spkPos, latPos, text)
+        return MingEngine.Prompt(ids.toIntArray(), spkPos, latPos, text, textPos)
     }
 }

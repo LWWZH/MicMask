@@ -114,6 +114,8 @@ object MingAssetStore {
             if (f.isFile) { b += f.length(); f.delete() }
             File(d, s.file + ".part").delete()
         }
+        // 端上由 llm_decode.onnx 改出的批量图（MingBatchGraph）
+        for (d in listOf(externalDir(ctx), internalDir(ctx))) File(d, micmask.core.MingBatchGraph.OUT).let { if (it.isFile) { b += it.length(); it.delete() } }
         return b
     }
 }

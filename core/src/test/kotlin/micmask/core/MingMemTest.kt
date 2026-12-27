@@ -24,8 +24,13 @@ class MingMemTest {
         val t0 = System.currentTimeMillis()
         val info = e.load(threads)
         println("MEM base=${base}MiB load=${System.currentTimeMillis() - t0}ms afterLoad=${status("VmRSS")}MiB (+${status("VmRSS") - base}) $info")
-        for (name in listOf("zh_short", "zh_short", "en_short")) {
-            val p = File(bench, "$name.ids").inputStream().use(MingBenchFiles::readPrompt)
+        // 从文字分词建提示词（带 textPos），同一句重合成也只复用到目标文本之前，和真机基准口径一致
+        val tok = QwenTokenizer.load(dir)
+        val texts = mapOf("zh_short" to "傍晚的风从山口吹过来，远处的云慢慢染成了金色。",
+            "zh_pen" to "窗边坐着几个备考的学生，他们埋头翻书，笔尖在纸上沙沙作响。",
+            "en_short" to "The evening wind drifts down from the hills, and the far clouds slowly turn to gold.")
+        for (name in listOf("zh_short", "zh_short", "zh_pen", "en_short")) {
+            val p = MingPrompt.build(tok, "诶，你今天有空吗？我们能不能聊聊这件事啊？", texts.getValue(name), voice.frames)
             System.gc(); resetPeak()
             val before = status("VmRSS")
             val (wav, t) = e.synthesize(p, voice, seed = 1895)

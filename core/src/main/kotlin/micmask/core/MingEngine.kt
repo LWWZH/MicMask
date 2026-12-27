@@ -34,7 +34,7 @@ import java.util.Random
  * token_embedding（fp16 表，约 260 MiB）不开 ORT 会话：直接 mmap 模型文件里的 raw_data，按 id 取行（[MmapEmbedding]）。
  * 以前每段临时开一次会话，每段约 0.9 s（真机），且瞬时多占约 520 MiB（模型字节 + 张量副本），是真机峰值 2119 MiB 的主因。
  */
-class MingEngine(private val dir: File) {
+class MingEngine(private val dir: File, private val wantBatch: Boolean = System.getProperty("micmask.ming.batch") == "1") {
     companion object {
         const val SAMPLE_RATE = 44100
         const val HIDDEN = 896
@@ -57,15 +57,18 @@ class MingEngine(private val dir: File) {
     class Voice(val spk: FloatArray, val lat: FloatArray, val frames: Int)
 
     /** 一段文本的 token id；[spkPos] 是说话人槽位置，[latPos] 起是 frames 个参考 latent 槽 */
-    class Prompt(val ids: IntArray, val spkPos: Int, val latPos: Int, val text: String)
+    /** [textPos]：目标文本从第几个 token 开始（之前是同一音色各段共用的前缀）；未知时不限 */
+    class Prompt(val ids: IntArray, val spkPos: Int, val latPos: Int, val text: String, val textPos: Int = Int.MAX_VALUE)
 
     class Timings {
         var embedMs = 0L; var prefillMs = 0L; var flowMs = 0L; var aggMs = 0L
         var decodeMs = 0L; var vocoderMs = 0L; var frames = 0; var prefillTokens = 0; var totalMs = 0L
         /** 从调用开始到第一次 onAudio 的时间（不流式时为整段完成时间）；vocoder 跑了几次 */
         var firstAudioMs = 0L; var vocoderRuns = 0
+        /** 预填时直接复用的前缀 token 数 */
+        var prefixReused = 0
         fun arMsPerFrame(): Double = if (frames == 0) 0.0 else (flowMs + aggMs + decodeMs).toDouble() / frames
-        override fun toString() = "embed=$embedMs prefill=$prefillMs($prefillTokens tok) flow=$flowMs agg=$aggMs " +
+        override fun toString() = "embed=$embedMs prefill=$prefillMs($prefillTokens tok+$prefixReused reused) flow=$flowMs agg=$aggMs " +
             "decode=$decodeMs vocoder=$vocoderMs($vocoderRuns×) first=$firstAudioMs frames=$frames ar=${"%.1f".format(arMsPerFrame())}ms/帧 total=$totalMs"
     }
 
@@ -80,6 +83,16 @@ class MingEngine(private val dir: File) {
     /** 参考 latent 槽经 aggregator 后的嵌入，按音色对象缓存（同一音色每段都一样，真机约 5 ms × 帧数/段） */
     private var slotVoice: Voice? = null
     private var slotEmb: FloatArray? = null
+    /**
+     * decode 会话用的是批量图（[MingBatchGraph]）：预填一次喂整段。默认关（[wantBatch]）：
+     * 数值等同官方 llm_prefill，比逐 token 快约 4 倍，但沙盒 ASR A/B（10 个种子）在「笔尖在纸上沙沙作响」一句上明显变差
+     * （CER 3.8% → 9.2%，「笔尖」常被读成「已经」），短句则持平或略好。留作开关，等真机听感再定。
+     */
+    var batchPrefill = false; private set
+    /** 上一次预填的 token 与各层 KV（[1,2,len,64]），按音色对象；新提示词与它的公共前缀（系统提示、说话人槽、参考文本）直接复用 */
+    private var pfxVoice: Voice? = null
+    private var pfxIds: IntArray? = null
+    private var pfxKv: Array<FloatArray>? = null
 
     val loaded get() = decode != null && flow != null && agg != null && vocoder != null
 
@@ -100,18 +113,23 @@ class MingEngine(private val dir: File) {
         val t0 = System.currentTimeMillis()
         fun open(n: String) = e.createSession(File(dir, n).absolutePath, o)
         table = MmapEmbedding(File(dir, "token_embedding.onnx"))
-        decode = open("llm_decode.onnx")
+        // 优先用改成可批量的 decode 图（同一份权重、同一个会话）；改不了或打不开就退回原图逐 token 预填
+        val bf = if (wantBatch) MingBatchGraph.ensure(dir) else null
+        decode = bf?.let { f -> runCatching { e.createSession(f.absolutePath, o) }.getOrNull() }
+        batchPrefill = decode != null
+        if (decode == null) decode = open("llm_decode.onnx")
         flow = open("flow_head.onnx")
         agg = open("aggregator.onnx")
         vocoder = open("vocoder.onnx")
         // decode 的输出 2.. 是 present_key/value_i，下一步对应输入名 past_key/value_i
         kvIn = decode!!.outputNames.drop(2).map { it.replace("present_", "past_") }
-        return "ming loaded ${System.currentTimeMillis() - t0} ms kv=${kvIn.size} rss=${peakRssMiB()}MiB"
+        return "ming loaded ${System.currentTimeMillis() - t0} ms kv=${kvIn.size} prefill=${if (batchPrefill) "batch" else "step"} rss=${peakRssMiB()}MiB"
     }
 
     fun close() {
         listOf(decode, flow, agg, vocoder).forEach { runCatching { it?.close() } }
         decode = null; flow = null; agg = null; vocoder = null; table = null; slotVoice = null; slotEmb = null
+        pfxVoice = null; pfxIds = null; pfxKv = null
         runCatching { opts?.close() }; opts = null
     }
 
@@ -152,14 +170,16 @@ class MingEngine(private val dir: File) {
         System.arraycopy(slots, 0, emb, p.latPos * HIDDEN, v.frames * HIDDEN)
         t.embedMs = System.currentTimeMillis() - t0
 
-        // 2. 逐 token 预填。kv 持有上一步的 Result，其输出张量直接作为下一步的 past 输入
+        // 2. 预填：批量图一次喂整段（因果掩码），否则逐 token。kv 持有上一步的 Result，其输出张量直接作为下一步的 past 输入
         t0 = System.currentTimeMillis()
         val empty = ArrayList<OnnxTensor>()
         var kv: OrtSession.Result? = null
-        fun step(x: OnnxTensor, pos: Int): OrtSession.Result {
+        fun step(x: OnnxTensor, pos: Int, q: Int = 1): OrtSession.Result {
             val feed = HashMap<String, OnnxTensor>(kvIn.size + 3)
-            val tPos = i64(longArrayOf(pos.toLong()), 1, 1)
-            val tMask = f32(FloatArray(pos + 1), 1, 1, 1, (pos + 1).toLong())
+            val tot = pos + q
+            val tPos = i64(LongArray(q) { (pos + it).toLong() }, 1, q.toLong())
+            // 第 i 个新 token 只看位置 ≤ pos+i；q=1 时全 0（与原来一致）
+            val tMask = f32(FloatArray(q * tot) { k -> if (k % tot > pos + k / tot) -1e9f else 0f }, 1, 1, q.toLong(), tot.toLong())
             feed["inputs_embeds"] = x; feed["position_ids"] = tPos; feed["attention_mask"] = tMask
             val prev = kv
             if (prev == null) {
@@ -169,11 +189,34 @@ class MingEngine(private val dir: File) {
             try { return dec.run(feed) } finally { tPos.close(); tMask.close(); prev?.close() }
         }
         try {
-            for (i in 0 until n) {
+            // 公共前缀：同一音色下各段只在目标文本处开始不同，前面那段 KV 逐位相同（因果），直接从缓存切出来当 past
+            var start = 0
+            val cIds = pfxIds; val cKv = pfxKv
+            if (cIds != null && cKv != null && pfxVoice === v) {
+                // 只复用到目标文本之前：同一段文本重合成也按「新文本」算，基准数字不被重复语料夸大
+                while (start < minOf(n - 1, cIds.size, p.textPos) && cIds[start] == p.ids[start]) start++
+                if (start > 0) {
+                    val lc = cIds.size
+                    val past = Array(kvIn.size) { i ->
+                        val src = cKv[i]; val a = FloatArray(2 * start * LATENT)
+                        for (h in 0 until 2) System.arraycopy(src, h * lc * LATENT, a, h * start * LATENT, start * LATENT)
+                        f32(a, 1, 2, start.toLong(), LATENT.toLong())
+                    }
+                    empty.addAll(past)   // 第一步用它们当 past（step 里 prev==null 时取 empty），预填完统一关
+                }
+            }
+            t.prefixReused = start
+            if (batchPrefill) f32(emb.copyOfRange(start * HIDDEN, n * HIDDEN), 1, (n - start).toLong(), HIDDEN.toLong()).use { x -> kv = step(x, start, n - start) }
+            else for (i in start until n) {
                 f32(emb.copyOfRange(i * HIDDEN, (i + 1) * HIDDEN), 1, 1, HIDDEN.toLong()).use { x -> kv = step(x, i) }
             }
             empty.forEach { it.close() }; empty.clear()
-            t.prefillMs = System.currentTimeMillis() - t0; t.prefillTokens = n
+            run {   // 存这次预填的 KV 供下一段复用（约 n×48×2×64×4 字节，120 token ≈ 2.9 MB）
+                val r0 = kv!!
+                pfxKv = Array(kvIn.size) { i -> val b = (r0.get(i + 2) as OnnxTensor).floatBuffer; FloatArray(b.remaining()).also { b.get(it) } }
+                pfxIds = p.ids.copyOf(); pfxVoice = v
+            }
+            t.prefillMs = System.currentTimeMillis() - t0; t.prefillTokens = n - start
 
             // 3. 逐帧：flow → 判停 →（流式送块）→ aggregator → decode
             val lats = ArrayList<FloatArray>()
