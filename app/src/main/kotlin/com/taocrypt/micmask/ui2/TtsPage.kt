@@ -148,6 +148,8 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 24.dp)) {
         com.taocrypt.micmask.ui2.chrome.ChromeTopSpacer()
+        if (com.taocrypt.micmask.BuildConfig.DEBUG) BenchCard(st, vm)
+
         // ---- 后端 ----
         SmallTitle(tr("合成引擎"))
         Card(Modifier.fillMaxWidth().padding(Pad2)) {
@@ -520,6 +522,29 @@ private fun MingVoiceCard(st: UiState, vm: MainViewModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(tr("取消"), onClick = { delName = null }, modifier = Modifier.weight(1f))
                 TextButton(tr("删除"), onClick = { vm.deleteMingVoice(n); delName = null }, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+            }
+        }
+    }
+}
+
+/** 基准模式（只在 debug / bench 包里显示），给 issue #40 外部测试者跑同口径数据 */
+@Composable
+private fun BenchCard(st: UiState, vm: MainViewModel) {
+    val t = st.ts
+    val view = androidx.compose.ui.platform.LocalView.current
+    DisposableEffect(t.benchRunning) { view.keepScreenOn = t.benchRunning; onDispose { view.keepScreenOn = false } }
+    SmallTitle(tr("基准模式"))
+    Card(Modifier.fillMaxWidth().padding(Pad2)) {
+        Column(Modifier.padding(16.dp)) {
+            Text(tr("依次测 GPT-SoVITS、Ming（先建音色）、Ming+骁龙 NPU：每条语料预热 1 次 + 测 3 次取中位数。先把两个模型和 Ming 建音色模型下好。全程约 20–40 分钟，屏幕保持常亮，别切后台。"),
+                fontSize = 13.sp, color = Dim)
+            LabeledSlider(tr("线程数"), "${t.benchThreads}", null, t.benchThreads.toFloat(), 1f..8f, 6) { vm.setBenchThreads(it.roundToInt()) }
+            if (t.bench.isNotBlank()) Text(t.bench, Modifier.padding(top = 8.dp), fontSize = 12.sp)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(if (t.benchRunning) tr("测试中…") else tr("开始基准"), onClick = { vm.runTtsBench() },
+                    enabled = !t.benchRunning && !t.selfTestRunning && !st.ttsBusy, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+                TextButton(tr("打包分享结果"), onClick = { vm.shareTtsBench() }, enabled = !t.benchRunning, modifier = Modifier.weight(1f))
             }
         }
     }

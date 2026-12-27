@@ -51,6 +51,10 @@ object TtsHub {
         val audio: FloatArray, val sampleRate: Int, val backend: String, val baseSeed: Long,
         val segments: Int, val cacheHits: Int, val steps: Int,
         val stageMs: LinkedHashMap<String, Long>, val synthMs: Long, val log: String,
+        /** 本次加载引擎用的时间（已加载为 0） */
+        val loadMs: Long = 0,
+        /** 从开始合成到第一段音频出来（可以开始播放）的时间；第一段命中缓存时为 0 */
+        val firstSegMs: Long = 0,
     )
 
     /** [stage] 给人看的阶段；[progress] 0..1；[steps] 累计 AR 步 / 帧 */
@@ -95,7 +99,9 @@ object TtsHub {
         unavailable(ctx, o)?.let { error(it) }
         val key = keyOf(o)
         var be = backend
+        var loadMs = 0L
         if (be == null || !be.loaded || backendKey != key) {
+            val tl = System.currentTimeMillis()
             runCatching { be?.close() }; backend = null
             progress?.on(tr("加载引擎…"), 0.02f, 0)
             val nb = create(ctx, o)
@@ -104,6 +110,7 @@ object TtsHub {
             L.i("TtsBackend ${nb.id} $info")
             if (!nb.loaded) { nb.close(); error(tr("TTS 引擎加载失败：{0}", info)) }
             backend = nb; backendKey = key; be = nb
+            loadMs = System.currentTimeMillis() - tl
         }
         if (o.backend == GSV) {
             progress?.on(tr("读取参考特征…"), 0.1f, 0)
@@ -125,7 +132,7 @@ object TtsHub {
         val sr = be.sampleRate
         val pieces = ArrayList<FloatArray>(n * 2)
         val stageMs = LinkedHashMap<String, Long>()
-        var steps = 0; var hits = 0
+        var steps = 0; var hits = 0; var firstSegMs = 0L
         val tAr = System.currentTimeMillis()
         for ((k, seg) in segs.withIndex()) {
             val segTag = if (n > 1) tr("第 {0}/{1} 段，", k + 1, n) else ""
@@ -145,6 +152,7 @@ object TtsHub {
                     progress?.on(tr("推理中（{0}第 %d 步，%.0f 秒）…", segTag).format(step, (System.currentTimeMillis() - tAr) / 1000f), p, steps + step)
                 }
                 cache.put(ck, r.audio); pieces.add(r.audio)
+                if (k == 0) firstSegMs = System.currentTimeMillis() - tAr
                 for ((name, ms) in r.stageMs) stageMs[name] = (stageMs[name] ?: 0L) + ms
                 steps += r.steps
                 if (n > 1) sb.append(tr("段 {0}：{1} 步，{2} ms\n", k + 1, r.steps, r.totalMs))
@@ -162,6 +170,6 @@ object TtsHub {
         if (hits > 0) sb.append(tr("复用缓存 {0} 段\n", hits))
         val sec = audio.size.toDouble() / sr
         sb.append(tr("合计 %d ms，音频 %.2f 秒，RTF %.2f\n").format(synthMs, sec, if (sec > 0) synthMs / 1000.0 / sec else 0.0))
-        return Result(audio, sr, be.id, baseSeed, n, hits, steps, stageMs, synthMs, sb.toString())
+        return Result(audio, sr, be.id, baseSeed, n, hits, steps, stageMs, synthMs, sb.toString(), loadMs, firstSegMs)
     }
 }

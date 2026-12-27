@@ -10,6 +10,8 @@
     <cache-path name="skinshare" path="skinshare/" />
     <cache-path name="kxshare" path="kxshare/" />
     <cache-path name="presetshare" path="presetshare/" />
+    <!-- TTS 基准结果打包分享 -->
+    <cache-path name="benchshare" path="benchshare/" />
     <!-- 文件变声结果分享 -->
     <external-files-path name="output" path="output/" />
     <files-path name="output_int" path="output/" />

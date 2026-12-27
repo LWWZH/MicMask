@@ -50,6 +50,10 @@ data class TtsUi(
     val mingCloneReady: Boolean = false,
     val mingCloneBusy: String = "",
     val mingNpu: Boolean = false,
+    /** 基准模式（debug / bench 包）：线程数、进行中、摘要 */
+    val benchThreads: Int = 4,
+    val benchRunning: Boolean = false,
+    val bench: String = "",
 )
 
 data class FileVcUi(
@@ -6336,6 +6340,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(ts = _state.value.ts.copy(mingReady = MingAssetStore.ready(ctx), mingBytes = MingAssetStore.bytes(ctx),
             mingVoices = voices, mingCloneReady = MingAssetStore.cloneReady(ctx),
             mingVoice = _state.value.ts.mingVoice.takeIf { it in voices } ?: MingVoices.BUILTIN))
+    }
+
+    fun setBenchThreads(n: Int) { _state.value = _state.value.copy(ts = _state.value.ts.copy(benchThreads = n.coerceIn(1, 8))) }
+
+    /** 基准模式：GSV / Ming（建音色后）/ Ming+NPU，各语料 1 次预热 + 3 次取中位数 */
+    fun runTtsBench() {
+        val t = _state.value.ts
+        if (t.benchRunning || t.selfTestRunning || _state.value.ttsBusy) return
+        _state.value = _state.value.copy(ts = t.copy(benchRunning = true, bench = tr("基准开始…")))
+        viewModelScope.launch(Dispatchers.Default) {
+            val rep = runCatching {
+                TtsBench.run(ctx, ttsOpts(), t.benchThreads) { line -> _state.value = _state.value.copy(ts = _state.value.ts.copy(bench = line)) }
+            }.getOrElse { L.e("TTS 基准失败", it); tr("基准失败：{0}", it.message) }
+            _state.value = _state.value.copy(ts = _state.value.ts.copy(benchRunning = false, bench = rep))
+            withContext(Dispatchers.Main) { refreshMing() }
+        }
+    }
+
+    /** 把最近一次基准结果和日志打包分享 */
+    fun shareTtsBench() {
+        Thread {
+            runCatching { shareFiles(listOf(TtsBench.zip(ctx)), "application/zip") }
+                .onFailure { L.e("分享基准结果失败", it); _state.value = _state.value.copy(error = tr("分享失败：{0}", it.message)) }
+        }.start()
     }
 
     fun setMingNpu(v: Boolean) {

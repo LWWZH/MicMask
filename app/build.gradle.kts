@@ -22,6 +22,8 @@ android {
         buildConfigField("String", "BEACON_APP_ID", "\"${env("BEACON_APP_ID")}\"")
         buildConfigField("String", "BEACON_KEY", "\"${env("BEACON_KEY")}\"")
         // 构建标识（CI 提交 + 运行号；本地构建为 local+构建时间秒，同 versionCode 的本地测试包互相升级也会重启旧注入进程）：App 连上注入进程时比对，同 versionCode 的测试包升级后也能认出旧注入进程并重启它
+        // 构建时的 git 提交（基准报告里记录用；取不到为空）
+        buildConfigField("String", "GIT_HEAD", "\"${runCatching { ProcessBuilder("git", "rev-parse", "--short=7", "HEAD").directory(rootProject.projectDir).start().inputStream.bufferedReader().readText().trim() }.getOrDefault("")}\"")
         buildConfigField("String", "BUILD_STAMP", "\"${env("GITHUB_SHA").take(12).ifEmpty { "local" + (System.currentTimeMillis() / 1000) }}-${env("GITHUB_RUN_ID")}\"")
         ndk {
             // 只出 arm64-v8a（ONNX Runtime 与原生声码器 libmicmask_vocoder.so）
@@ -61,7 +63,15 @@ android {
             getByName("debug") { signingConfig = signingConfigs.getByName("taocrypt") }
             getByName("release") { signingConfig = signingConfigs.getByName("taocrypt") }
         }
+        // TTS 基准测试包（issue #40 外部测试者用）：包名加 .bench、应用名「MicMask 基准」，能和官方版共存；其余同 debug（含 debug 资产）
+        create("bench") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".bench"
+            versionNameSuffix = "-bench"
+            matchingFallbacks += listOf("debug")
+        }
     }
+    sourceSets["bench"].assets.srcDir("src/debug/assets")
 
     lint {
         // CI 发版不因 lint 中断

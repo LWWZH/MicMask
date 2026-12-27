@@ -69,7 +69,8 @@ class MingBackend(private val ctx: Context, private val npu: Boolean = false) : 
         val tokMs = System.currentTimeMillis() - t0
         val (wav, tm) = e.synthesize(p, v, req.seed, onFrame = onStep)
         val st = linkedMapOf("tokenize" to tokMs, "embed" to tm.embedMs, "prefill" to tm.prefillMs,
-            "AR" to (tm.flowMs + tm.aggMs + tm.decodeMs), "flow" to tm.flowMs, "vocoder" to tm.vocoderMs)
+            "AR" to (tm.flowMs + tm.aggMs + tm.decodeMs), "flow" to tm.flowMs, "aggregator" to tm.aggMs, "decode" to tm.decodeMs,
+            "vocoder" to tm.vocoderMs)
         return TtsSegmentResult(wav, tm.frames, st, System.currentTimeMillis() - t0)
     }
 

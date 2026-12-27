@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TTS 基准测试包的应用名，和官方版区分 -->
+    <string name="app_name">MicMask 基准</string>
+</resources>
