@@ -26,7 +26,8 @@ import java.util.Random
  *
  * 只加载 llm_decode、不加载 llm_prefill：两张图共用 llm_weights.bin，但两个会话会各自预打包一份
  * 8-bit 权重（各约 490 MiB）。逐 token 预填多花一两秒，峰值省一半（沙盒 1.6 GiB → 0.84 GiB）。
- * token_embedding（fp16 表，约 260 MiB）只在算嵌入时临时打开，用完就关。
+ * token_embedding（fp16 表，约 260 MiB）不开 ORT 会话：直接 mmap 模型文件里的 raw_data，按 id 取行（[MmapEmbedding]）。
+ * 以前每段临时开一次会话，每段约 0.9 s（真机），且瞬时多占约 520 MiB（模型字节 + 张量副本），是真机峰值 2119 MiB 的主因。
  */
 class MingEngine(private val dir: File) {
     companion object {
@@ -66,6 +67,7 @@ class MingEngine(private val dir: File) {
     private var agg: OrtSession? = null
     private var vocoder: OrtSession? = null
     private var kvIn: List<String> = emptyList()
+    private var table: MmapEmbedding? = null
 
     val loaded get() = decode != null && flow != null && agg != null && vocoder != null
 
@@ -85,6 +87,7 @@ class MingEngine(private val dir: File) {
         opts = o
         val t0 = System.currentTimeMillis()
         fun open(n: String) = e.createSession(File(dir, n).absolutePath, o)
+        table = MmapEmbedding(File(dir, "token_embedding.onnx"))
         decode = open("llm_decode.onnx")
         flow = open("flow_head.onnx")
         agg = open("aggregator.onnx")
@@ -96,7 +99,7 @@ class MingEngine(private val dir: File) {
 
     fun close() {
         listOf(decode, flow, agg, vocoder).forEach { runCatching { it?.close() } }
-        decode = null; flow = null; agg = null; vocoder = null
+        decode = null; flow = null; agg = null; vocoder = null; table = null
         runCatching { opts?.close() }; opts = null
     }
 
@@ -104,15 +107,8 @@ class MingEngine(private val dir: File) {
     private fun i64(a: LongArray, vararg shape: Long) = OnnxTensor.createTensor(env, LongBuffer.wrap(a), shape)
     private fun floats(t: OnnxTensor): FloatArray { val b = t.floatBuffer; return FloatArray(b.remaining()).also { b.get(it) } }
 
-    /** 临时打开 token_embedding 算嵌入，用完即关（它不参与之后的循环） */
-    private fun embed(ids: IntArray): FloatArray {
-        val s = env!!.createSession(File(dir, "token_embedding.onnx").absolutePath, opts)
-        try {
-            i64(LongArray(ids.size) { ids[it].toLong() }, 1, ids.size.toLong()).use { t ->
-                s.run(mapOf("input_ids" to t)).use { r -> return floats(r.get(0) as OnnxTensor) }
-            }
-        } finally { s.close() }
-    }
+    /** token id → 嵌入（mmap 表，不开会话） */
+    internal fun embed(ids: IntArray): FloatArray = table!!.lookup(ids)
 
     private fun aggregate(latent: FloatArray, off: Int): FloatArray =
         f32(latent.copyOfRange(off, off + LATENT), 1, 1, LATENT.toLong()).use { t ->
