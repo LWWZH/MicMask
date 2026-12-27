@@ -77,6 +77,9 @@ class MingEngine(private val dir: File) {
     private var vocoder: OrtSession? = null
     private var kvIn: List<String> = emptyList()
     private var table: MmapEmbedding? = null
+    /** 参考 latent 槽经 aggregator 后的嵌入，按音色对象缓存（同一音色每段都一样，真机约 5 ms × 帧数/段） */
+    private var slotVoice: Voice? = null
+    private var slotEmb: FloatArray? = null
 
     val loaded get() = decode != null && flow != null && agg != null && vocoder != null
 
@@ -108,7 +111,7 @@ class MingEngine(private val dir: File) {
 
     fun close() {
         listOf(decode, flow, agg, vocoder).forEach { runCatching { it?.close() } }
-        decode = null; flow = null; agg = null; vocoder = null; table = null
+        decode = null; flow = null; agg = null; vocoder = null; table = null; slotVoice = null; slotEmb = null
         runCatching { opts?.close() }; opts = null
     }
 
@@ -142,7 +145,11 @@ class MingEngine(private val dir: File) {
         val n = p.ids.size
         val emb = embed(p.ids)
         System.arraycopy(v.spk, 0, emb, p.spkPos * HIDDEN, HIDDEN)
-        for (k in 0 until v.frames) System.arraycopy(aggregate(v.lat, k * LATENT), 0, emb, (p.latPos + k) * HIDDEN, HIDDEN)
+        val slots = slotEmb.takeIf { slotVoice === v } ?: FloatArray(v.frames * HIDDEN).also { a ->
+            for (k in 0 until v.frames) System.arraycopy(aggregate(v.lat, k * LATENT), 0, a, k * HIDDEN, HIDDEN)
+            slotVoice = v; slotEmb = a
+        }
+        System.arraycopy(slots, 0, emb, p.latPos * HIDDEN, v.frames * HIDDEN)
         t.embedMs = System.currentTimeMillis() - t0
 
         // 2. 逐 token 预填。kv 持有上一步的 Result，其输出张量直接作为下一步的 past 输入
