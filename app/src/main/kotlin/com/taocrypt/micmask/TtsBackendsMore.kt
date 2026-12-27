@@ -57,7 +57,13 @@ class MingBackend(private val ctx: Context, private val npu: Boolean = false) : 
         return "tokenizer ${tTok}ms; $info$npuInfo"
     }
 
-    override fun synthesize(req: TtsRequest, onStep: ((Int) -> Unit)?): TtsSegmentResult {
+    override fun synthesize(req: TtsRequest, onStep: ((Int) -> Unit)?): TtsSegmentResult = run(req, onStep, null)
+
+    /** 流式：首块 6 帧（0.48 s），之后每块翻倍，vocoder 因果所以拼接与整段一致（见 [MingEngine]） */
+    override fun synthesizeStream(req: TtsRequest, onStep: ((Int) -> Unit)?, onAudio: (FloatArray) -> Unit): TtsSegmentResult =
+        run(req, onStep, onAudio)
+
+    private fun run(req: TtsRequest, onStep: ((Int) -> Unit)?, onAudio: ((FloatArray) -> Unit)?): TtsSegmentResult {
         val e = engine ?: error(tr("未加载")); val t = tok!!
         val want = req.voice.ifBlank { VOICE_DEFAULT }
         if (voice == null || voiceName != want) {
@@ -67,7 +73,7 @@ class MingBackend(private val ctx: Context, private val npu: Boolean = false) : 
         val t0 = System.currentTimeMillis()
         val p = MingPrompt.build(t, refText, req.text, v.frames)
         val tokMs = System.currentTimeMillis() - t0
-        val (wav, tm) = e.synthesize(p, v, req.seed, onFrame = onStep)
+        val (wav, tm) = e.synthesize(p, v, req.seed, onFrame = onStep, onAudio = onAudio)
         val st = linkedMapOf("tokenize" to tokMs, "embed" to tm.embedMs, "prefill" to tm.prefillMs,
             "AR" to (tm.flowMs + tm.aggMs + tm.decodeMs), "flow" to tm.flowMs, "aggregator" to tm.aggMs, "decode" to tm.decodeMs,
             "vocoder" to tm.vocoderMs)

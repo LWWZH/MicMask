@@ -24,6 +24,11 @@ import java.util.Random
  * → vocoder(全部 latent) → 波形
  * ```
  *
+ * 流式（传 onAudio 时）：vocoder 是因果的（滑窗因果注意力 + 末尾 iSTFT 重叠相加），喂前 n 帧时前 n-1 帧的输出
+ * 与整句一次跑逐样本一致（沙盒实测 SNR >200 dB），只有最后一帧要等下一帧。于是每到第 6、12、24、48、96… 帧，
+ * 用「已生成的全部帧」跑一次 vocoder，送出新定稿的那几帧；判停后再跑一次送出剩余部分。不需要交叉淡化，拼接处无跳变。
+ * 代价：vocoder 总计算约为整句一次的 2–2.5 倍（真机整句 vocoder 约 9 ms/帧，AR 约 98 ms/帧，总耗时约 +8–10%）。
+ *
  * 只加载 llm_decode、不加载 llm_prefill：两张图共用 llm_weights.bin，但两个会话会各自预打包一份
  * 8-bit 权重（各约 490 MiB）。逐 token 预填多花一两秒，峰值省一半（沙盒 1.6 GiB → 0.84 GiB）。
  * token_embedding（fp16 表，约 260 MiB）不开 ORT 会话：直接 mmap 模型文件里的 raw_data，按 id 取行（[MmapEmbedding]）。
@@ -37,6 +42,8 @@ class MingEngine(private val dir: File) {
         const val SAMPLES_PER_FRAME = 3528
         const val MAX_FRAMES = 140
         const val CFG = 2.0f
+        /** 流式时第一块的帧数（6 帧 = 0.48 s），之后每块翻倍 */
+        const val STREAM_FIRST = 6
         val FILES = listOf("llm_decode.onnx", "llm_weights.bin", "flow_head.onnx", "aggregator.onnx", "vocoder.onnx", "token_embedding.onnx")
 
         /** 进程峰值常驻内存（VmHWM，MiB）；读不到返回 -1 */
@@ -55,9 +62,11 @@ class MingEngine(private val dir: File) {
     class Timings {
         var embedMs = 0L; var prefillMs = 0L; var flowMs = 0L; var aggMs = 0L
         var decodeMs = 0L; var vocoderMs = 0L; var frames = 0; var prefillTokens = 0; var totalMs = 0L
+        /** 从调用开始到第一次 onAudio 的时间（不流式时为整段完成时间）；vocoder 跑了几次 */
+        var firstAudioMs = 0L; var vocoderRuns = 0
         fun arMsPerFrame(): Double = if (frames == 0) 0.0 else (flowMs + aggMs + decodeMs).toDouble() / frames
         override fun toString() = "embed=$embedMs prefill=$prefillMs($prefillTokens tok) flow=$flowMs agg=$aggMs " +
-            "decode=$decodeMs vocoder=$vocoderMs frames=$frames ar=${"%.1f".format(arMsPerFrame())}ms/帧 total=$totalMs"
+            "decode=$decodeMs vocoder=$vocoderMs($vocoderRuns×) first=$firstAudioMs frames=$frames ar=${"%.1f".format(arMsPerFrame())}ms/帧 total=$totalMs"
     }
 
     private var env: OrtEnvironment? = null
@@ -118,9 +127,11 @@ class MingEngine(private val dir: File) {
     /**
      * 合成一段。返回 44.1 kHz 单声道波形。
      * @param seed flow 噪声种子
+     * @param onAudio 不为 null 时流式送出波形块（见类注释）；返回的波形就是这些块按顺序的拼接
      */
     fun synthesize(p: Prompt, v: Voice, seed: Long, cfg: Float = CFG, maxFrames: Int = MAX_FRAMES,
-                   onFrame: ((Int) -> Unit)? = null): Pair<FloatArray, Timings> {
+                   onFrame: ((Int) -> Unit)? = null, onAudio: ((FloatArray) -> Unit)? = null,
+                   streamFirst: Int = STREAM_FIRST): Pair<FloatArray, Timings> {
         check(loaded) { "Ming 未加载" }
         val t = Timings(); val tAll = System.currentTimeMillis()
         val rng = Random(seed)
@@ -157,8 +168,26 @@ class MingEngine(private val dir: File) {
             empty.forEach { it.close() }; empty.clear()
             t.prefillMs = System.currentTimeMillis() - t0; t.prefillTokens = n
 
-            // 3. 逐帧：flow → 判停 → aggregator → decode
+            // 3. 逐帧：flow → 判停 →（流式送块）→ aggregator → decode
             val lats = ArrayList<FloatArray>()
+            val pieces = ArrayList<FloatArray>()
+            var done = 0; var target = streamFirst.coerceAtLeast(1)
+            fun vocode(): FloatArray {
+                val t1 = System.currentTimeMillis()
+                val all = FloatArray(lats.size * LATENT).also { a -> lats.forEachIndexed { i, l -> System.arraycopy(l, 0, a, i * LATENT, LATENT) } }
+                val w = f32(all, 1, lats.size.toLong(), LATENT.toLong()).use { x ->
+                    vocoder!!.run(mapOf("latents" to x)).use { r -> floats(r.get(0) as OnnxTensor) }
+                }
+                t.vocoderMs += System.currentTimeMillis() - t1; t.vocoderRuns++
+                return w
+            }
+            fun emit(w: FloatArray, upTo: Int) {
+                if (upTo <= done) return
+                val piece = w.copyOfRange(done * SAMPLES_PER_FRAME, minOf(w.size, upTo * SAMPLES_PER_FRAME))
+                done = upTo; pieces.add(piece)
+                if (t.firstAudioMs == 0L) t.firstAudioMs = System.currentTimeMillis() - tAll
+                onAudio?.invoke(piece)
+            }
             var hist: OnnxTensor = f32(v.lat.copyOfRange((v.frames - 1) * LATENT, v.frames * LATENT), 1, 1, LATENT.toLong())
             var histRes: OrtSession.Result? = null
             val cfgT = f32(floatArrayOf(cfg))
@@ -182,6 +211,8 @@ class MingEngine(private val dir: File) {
                     val stop = floats(r.get(1) as OnnxTensor)
                     val pStop = 1.0 / (1.0 + Math.exp((stop[0] - stop[1]).toDouble()))
                     if (pStop > 0.5 && f > 3) break
+                    // 流式：喂入 n 帧时前 n-1 帧已定稿
+                    if (onAudio != null && lats.size - 1 >= target) { emit(vocode(), lats.size - 1); target *= 2 }
 
                     t0 = System.currentTimeMillis()
                     val ar = ag.run(mapOf("latent" to sampled))
@@ -195,13 +226,10 @@ class MingEngine(private val dir: File) {
                 cfgT.close(); histRes?.close() ?: hist.close()
             }
 
-            // 4. 声码器
-            t0 = System.currentTimeMillis()
-            val all = FloatArray(lats.size * LATENT).also { a -> lats.forEachIndexed { i, l -> System.arraycopy(l, 0, a, i * LATENT, LATENT) } }
-            val wav = f32(all, 1, lats.size.toLong(), LATENT.toLong()).use { x ->
-                vocoder!!.run(mapOf("latents" to x)).use { r -> floats(r.get(0) as OnnxTensor) }
-            }
-            t.vocoderMs = System.currentTimeMillis() - t0
+            // 4. 声码器（流式时送出剩余部分）
+            emit(vocode(), lats.size)
+            val wav = if (pieces.size == 1) pieces[0] else FloatArray(pieces.sumOf { it.size }).also { a ->
+                var o = 0; for (x in pieces) { System.arraycopy(x, 0, a, o, x.size); o += x.size } }
             t.totalMs = System.currentTimeMillis() - tAll
             return wav to t
         } finally {

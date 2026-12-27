@@ -55,7 +55,12 @@ object TtsHub {
         val loadMs: Long = 0,
         /** 从开始合成到第一段音频出来（可以开始播放）的时间；第一段命中缓存时为 0 */
         val firstSegMs: Long = 0,
+        /** 从开始合成到第一次 onAudio（真实首块）的时间；没传 onAudio 时等于 [firstSegMs] */
+        val firstAudioMs: Long = 0,
     )
+
+    /** 流式输出：按顺序送出的 PCM 块（含段间停顿与命中缓存的段），[sampleRate] 为该次结果的采样率 */
+    fun interface AudioSink { fun on(pcm: FloatArray, sampleRate: Int) }
 
     /** [stage] 给人看的阶段；[progress] 0..1；[steps] 累计 AR 步 / 帧 */
     fun interface Progress { fun on(stage: String, progress: Float, steps: Int) }
@@ -89,12 +94,12 @@ object TtsHub {
     /** 释放模型（切后端、删模型、内存紧张时） */
     fun release() = synchronized(lock) { runCatching { backend?.close() }; backend = null; backendKey = "" }
 
-    fun synthesize(ctx: Context, text: String, o: Opts, progress: Progress? = null, threads: Int = 4): Result = synchronized(lock) {
+    fun synthesize(ctx: Context, text: String, o: Opts, progress: Progress? = null, threads: Int = 4, onAudio: AudioSink? = null): Result = synchronized(lock) {
         busy = true
-        try { run(ctx, text, o, progress, threads) } finally { busy = false }
+        try { run(ctx, text, o, progress, threads, onAudio) } finally { busy = false }
     }
 
-    private fun run(ctx: Context, text: String, o: Opts, progress: Progress?, threads: Int): Result {
+    private fun run(ctx: Context, text: String, o: Opts, progress: Progress?, threads: Int, onAudio: AudioSink?): Result {
         val sb = StringBuilder()
         unavailable(ctx, o)?.let { error(it) }
         val key = keyOf(o)
@@ -132,8 +137,13 @@ object TtsHub {
         val sr = be.sampleRate
         val pieces = ArrayList<FloatArray>(n * 2)
         val stageMs = LinkedHashMap<String, Long>()
-        var steps = 0; var hits = 0; var firstSegMs = 0L
+        var steps = 0; var hits = 0; var firstSegMs = 0L; var firstAudioMs = 0L
         val tAr = System.currentTimeMillis()
+        fun out(pcm: FloatArray) {
+            if (onAudio == null || pcm.isEmpty()) return
+            if (firstAudioMs == 0L) firstAudioMs = (System.currentTimeMillis() - tAr).coerceAtLeast(1)
+            onAudio.on(pcm, sr)
+        }
         for ((k, seg) in segs.withIndex()) {
             val segTag = if (n > 1) tr("第 {0}/{1} 段，", k + 1, n) else ""
             val p0 = 0.3f + 0.65f * k / n; val span = 0.65f / n
@@ -142,22 +152,23 @@ object TtsHub {
             val ck = req.cacheKey(be.id)
             val cached = cache.get(ck)
             if (cached != null) {
-                hits++; pieces.add(cached)
+                hits++; pieces.add(cached); out(cached)
                 if (n > 1) sb.append(tr("段 {0}：复用缓存\n", k + 1))
             } else {
                 progress?.on(tr("推理中（{0}…）", segTag.trimEnd('，')), p0, steps)
-                val r = be.synthesize(req) { step ->
+                val onStep: (Int) -> Unit = { step ->
                     val p = p0 + span * (0.9f * (1f - kotlin.math.exp(-step / 60f)))
                     if (step % 10 == 0) L.i("tts> 段 %d/%d 第 %d 步，已用 %.1f 秒".format(k + 1, n, step, (System.currentTimeMillis() - tAr) / 1000f))
                     progress?.on(tr("推理中（{0}第 %d 步，%.0f 秒）…", segTag).format(step, (System.currentTimeMillis() - tAr) / 1000f), p, steps + step)
                 }
+                val r = if (onAudio != null) be.synthesizeStream(req, onStep) { out(it) } else be.synthesize(req, onStep)
                 cache.put(ck, r.audio); pieces.add(r.audio)
                 if (k == 0) firstSegMs = System.currentTimeMillis() - tAr
                 for ((name, ms) in r.stageMs) stageMs[name] = (stageMs[name] ?: 0L) + ms
                 steps += r.steps
                 if (n > 1) sb.append(tr("段 {0}：{1} 步，{2} ms\n", k + 1, r.steps, r.totalMs))
             }
-            if (seg.pauseAfterMs > 0 && k < n - 1) pieces.add(FloatArray(sr * seg.pauseAfterMs / 1000))
+            if (seg.pauseAfterMs > 0 && k < n - 1) FloatArray(sr * seg.pauseAfterMs / 1000).let { pieces.add(it); out(it) }
         }
         val audio = FloatArray(pieces.sumOf { it.size })
         run { var off = 0; for (p in pieces) { System.arraycopy(p, 0, audio, off, p.size); off += p.size } }
@@ -170,6 +181,7 @@ object TtsHub {
         if (hits > 0) sb.append(tr("复用缓存 {0} 段\n", hits))
         val sec = audio.size.toDouble() / sr
         sb.append(tr("合计 %d ms，音频 %.2f 秒，RTF %.2f\n").format(synthMs, sec, if (sec > 0) synthMs / 1000.0 / sec else 0.0))
-        return Result(audio, sr, be.id, baseSeed, n, hits, steps, stageMs, synthMs, sb.toString(), loadMs, firstSegMs)
+        return Result(audio, sr, be.id, baseSeed, n, hits, steps, stageMs, synthMs, sb.toString(), loadMs, firstSegMs,
+            if (onAudio != null && firstAudioMs > 0) firstAudioMs else firstSegMs)
     }
 }

@@ -21,6 +21,12 @@ interface TtsBackend {
     /** 加载模型，返回给日志看的说明；失败时 [loaded] 仍为 false */
     fun load(threads: Int): String
     fun synthesize(req: TtsRequest, onStep: ((Int) -> Unit)?): TtsSegmentResult
+    /**
+     * 流式合成：边合成边用 [onAudio] 送出本段的 PCM 块（[sampleRate]），返回的 audio 是这些块的拼接。
+     * 默认整段合成完一次送出；能流式的后端（Ming）覆盖它。
+     */
+    fun synthesizeStream(req: TtsRequest, onStep: ((Int) -> Unit)?, onAudio: (FloatArray) -> Unit): TtsSegmentResult =
+        synthesize(req, onStep).also { onAudio(it.audio) }
     fun close()
 }
 

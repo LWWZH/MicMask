@@ -84,6 +84,7 @@ object TtsBench {
             .put("app", "${ctx.packageName} $ver").put("git", BuildConfig.GIT_HEAD).put("build", BuildConfig.BUILD_STAMP).put("build_type", BuildConfig.BUILD_TYPE)
             .put("threads", threads).put("ep", "CPU").put("opt", "ALL_OPT").put("seed", SEED)
             .put("protocol", "1 warmup + $RUNS measured, median")
+            .put("streaming", "first_chunk_ms = first streamed PCM chunk (Ming streams, first 6 frames then doubling); rtf includes streaming overhead")
     }
 
     // ------------------------------------------------------------------ 统计
@@ -93,8 +94,8 @@ object TtsBench {
     private class Run(val r: TtsHub.Result, val before: JSONObject, val after: JSONObject) {
         val audioS = r.audio.size.toDouble() / r.sampleRate
         val rtf = if (audioS > 0) r.synthMs / 1000.0 / audioS else 0.0
-        /** 整段一起出的后端（远程）没有分段计时，首块就是总时间 */
-        val first = if (r.firstSegMs > 0) r.firstSegMs else r.synthMs
+        /** 真实首块：流式回调第一次送出音频的时间（Ming 流式；GSV/远程整段出，等于第一段完成）；都没有时用总时间 */
+        val first = when { r.firstAudioMs > 0 -> r.firstAudioMs; r.firstSegMs > 0 -> r.firstSegMs; else -> r.synthMs }
     }
 
     private fun caseJson(c: Case, warm: Run, runs: List<Run>): JSONObject {
@@ -129,7 +130,8 @@ object TtsBench {
                 onLine(tr("基准：{0} {1} {2}…", label, c.id, tag))
                 TtsHub.cache.clear()
                 val b = state(ctx)
-                val r = TtsHub.synthesize(ctx, c.text, o, threads = threads)
+                // 走流式回调（Ming 边合成边出块），首块按真实送出时间算；RTF 含流式的 vocoder 额外开销
+                val r = TtsHub.synthesize(ctx, c.text, o, threads = threads, onAudio = { _, _ -> })
                 if (r.loadMs > 0 && loadMs < 0) { loadMs = r.loadMs; loadLog = r.log.lineSequence().firstOrNull() ?: "" }
                 return Run(r, b, state(ctx))
             }
