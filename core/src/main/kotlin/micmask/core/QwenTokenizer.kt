@@ -15,10 +15,17 @@ class QwenTokenizer(vocab: Map<String, Int>, merges: List<String>, added: Map<St
     companion object {
         val FILES = listOf("vocab.json", "merges.txt", "added_tokens.json")
 
-        /** Qwen2 tokenizer.json 里的预分词正则；UNICODE_CHARACTER_CLASS 让 \s 与 Rust/onig 一样按 Unicode 空白 */
+        /**
+         * Qwen2 tokenizer.json 里的预分词正则。Android 的 java.util.regex 不支持
+         * UNICODE_CHARACTER_CLASS flag（编译时抛 IllegalArgumentException），所以不带 flag：
+         * \s / \S 用 Unicode White_Space 的显式字符集展开，与 Rust 正则以及带该 flag 时
+         * Java 的 \s 完全一致；收缩词用 [sS] 等显式大小写，避开 (?i:...) 在不同引擎上的差异。
+         */
+        private val WS = "\t\n\u000B\u000C\r\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000"
         private val PRE = Pattern.compile(
-            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            Pattern.UNICODE_CHARACTER_CLASS)
+            "'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD]" +
+                "|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^$WS\\p{L}\\p{N}]+[\\r\\n]*" +
+                "|[$WS]*[\\r\\n]+|[$WS]+(?![^$WS])|[$WS]+")
 
         /** GPT-2 的字节 → 可见 Unicode 字符表 */
         private val BYTE2CHAR: CharArray = run {
