@@ -297,7 +297,14 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
             SwitchPreference(checked = st.ts.streamPlay, onCheckedChange = { vm.setTtsStreamPlay(it) }, title = tr("边生成边播"),
                 summary = tr("第一段一出来就开始播，不用等整段合成完；手机慢时段与段之间可能多停一下"))
             if (st.ts.backend == com.taocrypt.micmask.TtsHub.GSV) SwitchPreference(checked = st.ts.leadChunk, onCheckedChange = { vm.setTtsLeadChunk(it) },
+                enabled = st.ts.cut != com.taocrypt.micmask.TtsText.Cut.NONE.id,
                 title = tr("首句先出短段"), summary = tr("把第一句在逗号处切出一小段先合成，更快听到声音"))
+            val cuts = cutLabels()
+            val ci = cuts.indexOfFirst { it.first == st.ts.cut }.coerceAtLeast(0)
+            com.taocrypt.micmask.ui2.chrome.GlassDropdownPreference(items = cuts.map { it.second }, selectedIndex = ci, title = tr("切句方式"),
+                summary = cutHint(cuts[ci].first), enabled = !st.ttsBusy) { vm.setTtsCut(cuts[it].first) }
+            LabeledSlider(tr("段间停顿"), tr("%.2f 秒").format(st.ts.pauseMs / 1000f), tr("每段之间插入的静音，段落之间再多 0.2 秒"),
+                st.ts.pauseMs / 1000f, 0f..2f, 39) { vm.setTtsPause((it * 1000).roundToInt()) }
         }
 
         // ---- 合成 ----
@@ -413,6 +420,25 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
             }
         }
     }
+}
+
+/** 切句方式（C2-20，对应桌面版 GPT-SoVITS cut0–cut5），默认按标点符号 */
+private fun cutLabels(): List<Pair<String, String>> = listOf(
+    com.taocrypt.micmask.TtsText.Cut.PUNCT.id to tr("按标点符号切（默认）"),
+    com.taocrypt.micmask.TtsText.Cut.NONE.id to tr("不切"),
+    com.taocrypt.micmask.TtsText.Cut.FOUR.id to tr("凑四句一切"),
+    com.taocrypt.micmask.TtsText.Cut.FIFTY.id to tr("凑50字一切"),
+    com.taocrypt.micmask.TtsText.Cut.ZH_PERIOD.id to tr("按中文句号。切"),
+    com.taocrypt.micmask.TtsText.Cut.EN_PERIOD.id to tr("按英文句号.切"),
+)
+
+private fun cutHint(id: String): String = when (com.taocrypt.micmask.TtsText.Cut.of(id)) {
+    com.taocrypt.micmask.TtsText.Cut.NONE -> tr("整段一次合成（只按换行分段）；太长仍会按逗号切开")
+    com.taocrypt.micmask.TtsText.Cut.FOUR -> tr("按标点切成小句，每四句合成一次")
+    com.taocrypt.micmask.TtsText.Cut.FIFTY -> tr("按标点切成小句，凑到约 50 字合成一次")
+    com.taocrypt.micmask.TtsText.Cut.ZH_PERIOD -> tr("只在「。」处切")
+    com.taocrypt.micmask.TtsText.Cut.EN_PERIOD -> tr("只在英文句号处切（小数点不算）")
+    com.taocrypt.micmask.TtsText.Cut.PUNCT -> tr("在句号、问号、感叹号等句末标点处切，太长再按逗号切")
 }
 
 @Composable

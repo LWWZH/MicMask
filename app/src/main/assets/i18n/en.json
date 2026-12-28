@@ -3516,5 +3516,22 @@
   "首句先出短段": "Short first chunk",
   "把第一句在逗号处切出一小段先合成，更快听到声音": "Split a short piece off the first sentence at a comma and synthesize it first, so you hear audio sooner",
   "停止播放": "Stop playback",
-  "首块 %.1f 秒出声": "First audio after %.1f s"
+  "首块 %.1f 秒出声": "First audio after %.1f s",
+  "切句 {0}，段间停顿 {1} ms\n": "Cut {0}, pause {1} ms between segments\n",
+  "切句方式": "Sentence splitting",
+  "%.2f 秒": "%.2f s",
+  "段间停顿": "Pause between segments",
+  "每段之间插入的静音，段落之间再多 0.2 秒": "Silence inserted between segments; 0.2 s more between paragraphs",
+  "按标点符号切（默认）": "By punctuation (default)",
+  "不切": "No splitting",
+  "凑四句一切": "Every four sentences",
+  "凑50字一切": "About 50 characters each",
+  "按中文句号。切": "At Chinese full stops (。)",
+  "按英文句号.切": "At English periods (.)",
+  "整段一次合成（只按换行分段）；太长仍会按逗号切开": "Synthesize the whole text at once (only line breaks split it); very long text is still split at commas",
+  "按标点切成小句，每四句合成一次": "Split at punctuation and synthesize four clauses at a time",
+  "按标点切成小句，凑到约 50 字合成一次": "Split at punctuation and synthesize about 50 characters at a time",
+  "只在「。」处切": "Split only at 。",
+  "只在英文句号处切（小数点不算）": "Split only at English periods (decimal points don't count)",
+  "在句号、问号、感叹号等句末标点处切，太长再按逗号切": "Split at sentence-ending punctuation (. ? ! etc.), then at commas if still too long"
 }

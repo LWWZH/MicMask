@@ -12,8 +12,10 @@ interface TtsBackend {
     /** 稳定 id，进缓存 key 和日志 */
     val id: String
     val sampleRate: Int
-    /** 每段最多可读字符数，交给 [TtsText.split] */
+    /** 每段最多可读字符数，交给 [TtsText.split]（默认「按标点」切句时的上限） */
     val maxSegmentUnits: Int
+    /** 引擎能接受的一段最长可读字符数：用户选了别的切句方式（不切、凑四句…）时的上限，默认同 [maxSegmentUnits] */
+    val hardMaxUnits: Int get() = maxSegmentUnits
     val loaded: Boolean
     /** 能读英文 / 原样数字（Ming、远程）；false 时编排层先做中文数字规范化并只保留含汉字的段（GSV 端侧 G2P 只认中文） */
     val latinOk: Boolean get() = false
@@ -58,6 +60,8 @@ class GsvBackend(private val dir: File, private val refs: (String) -> Pair<TtsEn
     override val id = "gsv"
     override val sampleRate = TtsEngine.SAMPLE_RATE
     override val maxSegmentUnits = 50
+    /** AR 上限 1500 步（25 Hz，60 秒）；120 字约 30 秒，留一半余量 */
+    override val hardMaxUnits = 120
 
     private var engine: TtsEngine? = null
     override val loaded: Boolean get() = engine?.loaded == true

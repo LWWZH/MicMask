@@ -20,9 +20,9 @@ package com.taocrypt.micmask
  *
  * 规则思路参考 Ming-3.0-tts 的 TalkerTN（MIT，inclusionAI），代码是按需重写的精简版，未复制其规则表。
  *
- * ## 切句（[split]）
+ * ## 切句（[split] / [cut]）
  *
- * 先按句末标点（。！？；…和换行）切，太短的句子并到后一句，超过上限的再按逗号切，
+ * 切句方式见 [Cut]（默认按标点）。按标点时先按句末标点（。！？；…和换行）切，太短的句子并到后一句，超过上限的再按逗号切，
  * 仍超的硬切。长度按「可读字符」数（汉字、字母、数字），标点不计。
  * GSV 每段建议 ≤ 50 字；Ming 每次调用上限 140 帧（约 11 秒，约 45 个汉字）。
  */
@@ -31,8 +31,10 @@ object TtsText {
     /** 一段待合成文本，以及它之后要插的停顿（毫秒） */
     data class Segment(val text: String, val pauseAfterMs: Int)
 
+    /** 默认段间停顿；段落之间再多停 [PARAGRAPH_EXTRA_MS]（默认合计 [PARAGRAPH_PAUSE_MS]） */
     const val PAUSE_MS = 300
-    const val PARAGRAPH_PAUSE_MS = 500
+    const val PARAGRAPH_EXTRA_MS = 200
+    const val PARAGRAPH_PAUSE_MS = PAUSE_MS + PARAGRAPH_EXTRA_MS
 
     private val DIGIT = "零一二三四五六七八九"
 
@@ -154,6 +156,7 @@ object TtsText {
 
     private const val STOP = "。！？!?；;…"
     private const val COMMA = "，,、：:"
+    private const val CLOSE = "”’」』\"')）"
 
     private fun speakable(c: Char) = c.isLetterOrDigit()
     private fun latin(c: Char) = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '\''
@@ -184,13 +187,55 @@ object TtsText {
     }
 
     /**
-     * 切成若干段。
+     * 切句方式（C2-20），对应桌面版 GPT-SoVITS 的 cut0–cut5，思路相同、代码自写：
+     *
+     * | id | 方式 | 先切开的位置 | 再合并 |
+     * |---|---|---|---|
+     * | cut0 | 不切 | 只按换行 | — |
+     * | cut1 | 凑四句一切 | 所有标点 | 每 4 小句一段 |
+     * | cut2 | 凑50字一切 | 所有标点 | 贪心凑到不超过 50 字 |
+     * | cut3 | 按中文句号 | 。 | — |
+     * | cut4 | 按英文句号 | .（数字里的小数点不算） | — |
+     * | cut5 | 按标点符号（默认） | 句末标点 。！？；… | 见 [split] |
+     *
+     * 所有方式都先按换行分段（段落间停顿更长），都把太短的小句并到后一句，
+     * 超过上限的段都按逗号再切、仍超就硬切（上限由调用方给，见 [TtsBackend.hardMaxUnits]）。
+     */
+    enum class Cut(val id: String) {
+        NONE("cut0"), FOUR("cut1"), FIFTY("cut2"), ZH_PERIOD("cut3"), EN_PERIOD("cut4"), PUNCT("cut5");
+        companion object {
+            val DEFAULT = PUNCT
+            fun of(id: String?): Cut = values().firstOrNull { it.id == id } ?: DEFAULT
+        }
+    }
+
+    /** 凑四句一切的句数、凑50字一切的字数 */
+    const val CUT_SENTENCES = 4
+    const val CUT_UNITS = 50
+
+    /**
+     * 切成若干段（按标点，默认方式）。
      * @param maxUnits 每段最多可读字符数
      * @param minUnits 少于这个数的句子并到后一句
      */
-    fun split(text: String, maxUnits: Int = 50, minUnits: Int = 6): List<Segment> {
-        // 1. 句末标点与换行
+    fun split(text: String, maxUnits: Int = 50, minUnits: Int = 6): List<Segment> = cut(text, Cut.PUNCT, maxUnits, minUnits)
+
+    /**
+     * 按 [mode] 切成若干段。
+     * @param maxUnits 每段上限（超了按逗号再切、仍超硬切）
+     * @param minUnits 少于这个数的句子并到后一句（不跨段落）
+     * @param pauseMs 段间停顿；段落之间再多停 [PARAGRAPH_EXTRA_MS]
+     */
+    fun cut(text: String, mode: Cut, maxUnits: Int = 50, minUnits: Int = 6, pauseMs: Int = PAUSE_MS): List<Segment> {
         data class Piece(val text: String, val paragraphEnd: Boolean)
+        val brk: (String, Int) -> Boolean = when (mode) {
+            Cut.NONE -> { _, _ -> false }
+            Cut.PUNCT -> { t, i -> t[i] in STOP }
+            Cut.ZH_PERIOD -> { t, i -> t[i] == '。' }
+            Cut.EN_PERIOD -> { t, i -> t[i] == '.' && !(i > 0 && t[i - 1].isDigit() && i + 1 < t.length && t[i + 1].isDigit()) }
+            Cut.FOUR, Cut.FIFTY -> { t, i -> t[i] in STOP || t[i] in COMMA }
+        }
+        // 1. 换行分段 + 按方式切小句
         val raw = ArrayList<Piece>()
         val cur = StringBuilder()
         var i = 0
@@ -202,26 +247,44 @@ object TtsText {
                 cur.clear(); i++; continue
             }
             cur.append(c)
-            if (c in STOP) {
+            if (brk(text, i)) {
                 // 连续的句末标点和右引号跟着上一句走
-                while (i + 1 < text.length && (text[i + 1] in STOP || text[i + 1] in "”’」』\"')）")) {
+                while (i + 1 < text.length && (text[i + 1] in STOP || text[i + 1] in CLOSE)) {
                     i++; cur.append(text[i])
                 }
-                raw.add(Piece(cur.toString().trim(), false)); cur.clear()
+                if (cur.isNotBlank()) raw.add(Piece(cur.toString().trim(), false))
+                cur.clear()
             }
             i++
         }
         if (cur.isNotBlank()) raw.add(Piece(cur.toString().trim(), false))
 
-        // 2. 超长句按逗号再切，仍超就硬切
+        // 2. 凑句：同一段落里按句数 / 字数合并
+        val grouped = if (mode != Cut.FOUR && mode != Cut.FIFTY) raw else {
+            val out = ArrayList<Piece>()
+            val acc = StringBuilder(); var cnt = 0
+            for (p in raw) {
+                if (mode == Cut.FIFTY && acc.isNotEmpty() && units(acc.toString()) + units(p.text) > CUT_UNITS) {
+                    out.add(Piece(acc.toString(), false)); acc.clear(); cnt = 0
+                }
+                acc.append(p.text); cnt++
+                if (p.paragraphEnd || (mode == Cut.FOUR && cnt >= CUT_SENTENCES)) {
+                    out.add(Piece(acc.toString(), p.paragraphEnd)); acc.clear(); cnt = 0
+                }
+            }
+            if (acc.isNotEmpty()) out.add(Piece(acc.toString(), false))
+            out
+        }
+
+        // 3. 超长句按逗号再切，仍超就硬切
         val pieces = ArrayList<Piece>()
-        for (p in raw) {
+        for (p in grouped) {
             if (units(p.text) <= maxUnits) { pieces.add(p); continue }
             val parts = cutAt(p.text, COMMA, maxUnits).flatMap { hardCut(it, maxUnits) }
             parts.forEachIndexed { k, s -> pieces.add(Piece(s, p.paragraphEnd && k == parts.lastIndex)) }
         }
 
-        // 3. 太短的并到后一句（不跨段落）
+        // 4. 太短的并到后一句（不跨段落）
         val merged = ArrayList<Piece>()
         var acc: Piece? = null
         for (p in pieces) {
@@ -241,8 +304,9 @@ object TtsText {
         }
 
         val out = merged.filter { units(it.text) > 0 }
+        val pause = pauseMs.coerceAtLeast(0)
         return out.mapIndexed { k, p ->
-            Segment(p.text, if (k == out.lastIndex) 0 else if (p.paragraphEnd) PARAGRAPH_PAUSE_MS else PAUSE_MS)
+            Segment(p.text, if (k == out.lastIndex) 0 else if (p.paragraphEnd) pause + PARAGRAPH_EXTRA_MS else pause)
         }
     }
 

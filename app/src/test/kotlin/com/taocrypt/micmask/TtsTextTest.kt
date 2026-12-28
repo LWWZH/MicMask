@@ -119,4 +119,74 @@ class TtsTextTest {
         assertEquals(tail, TtsText.leadSplit(tail))
         assertEquals(emptyList<TtsText.Segment>(), TtsText.leadSplit(emptyList()))
     }
+
+    // ---------------------------------------------------------------- 切句方式（C2-20）
+
+    private val story = "第一句话在这里。第二句话，带一个逗号！第三句话也在这里？第四句。第五句话写长一点点，好让它够长。"
+    private fun texts(mode: TtsText.Cut, t: String = story, max: Int = 120) = TtsText.cut(t, mode, maxUnits = max).map { it.text }
+
+    @Test fun cutIdsRoundTrip() {
+        assertEquals(TtsText.Cut.PUNCT, TtsText.Cut.of(null))
+        assertEquals(TtsText.Cut.PUNCT, TtsText.Cut.of("bogus"))
+        for (c in TtsText.Cut.values()) assertEquals(c, TtsText.Cut.of(c.id))
+        assertEquals(listOf("cut0", "cut1", "cut2", "cut3", "cut4", "cut5"), TtsText.Cut.values().map { it.id }.sorted())
+    }
+
+    @Test fun punctIsDefaultSplit() {
+        val long = "第一句话说得比较长一些用来测试。" + "这是一段没有句号但是有逗号，".repeat(6) + "结束。\n第二段的第一句话在这里。"
+        assertEquals(TtsText.split(long, maxUnits = 30), TtsText.cut(long, TtsText.Cut.PUNCT, maxUnits = 30))
+        assertEquals(TtsText.split(story), TtsText.cut(story, TtsText.Cut.DEFAULT))
+    }
+
+    @Test fun cutNoneKeepsParagraphs() {
+        assertEquals(listOf(story), texts(TtsText.Cut.NONE))
+        val two = TtsText.cut("第一段的第一句。第一段的第二句。\n第二段只有这一句话。", TtsText.Cut.NONE)
+        assertEquals(listOf("第一段的第一句。第一段的第二句。", "第二段只有这一句话。"), two.map { it.text })
+        assertEquals(TtsText.PARAGRAPH_PAUSE_MS, two[0].pauseAfterMs)
+        // 超过上限仍按逗号切
+        val capped = TtsText.cut("这是一段没有句号但是有逗号，".repeat(6), TtsText.Cut.NONE, maxUnits = 30)
+        assertTrue(capped.size > 1)
+        capped.forEach { assertTrue(it.text, TtsText.units(it.text) <= 30) }
+    }
+
+    @Test fun cutFourSentences() {
+        // 所有标点都算小句，共 7 句：前 4 句一段，剩 3 句一段
+        assertEquals(listOf("第一句话在这里。第二句话，带一个逗号！第三句话也在这里？", "第四句。第五句话写长一点点，好让它够长。"), texts(TtsText.Cut.FOUR))
+    }
+
+    @Test fun cutFiftyUnits() {
+        val t = "这是第一个小句子，".repeat(12)   // 每小句 8 字
+        // 6 句 48 字一段，第 7 句会超过 50
+        assertEquals(listOf(48, 48), texts(TtsText.Cut.FIFTY, t).map { TtsText.units(it) })
+    }
+
+    @Test fun cutZhPeriodOnly() {
+        assertEquals(listOf("第一句话在这里。", "第二句话，带一个逗号！第三句话也在这里？第四句。", "第五句话写长一点点，好让它够长。"), texts(TtsText.Cut.ZH_PERIOD))
+    }
+
+    @Test fun cutEnPeriodSkipsDecimals() {
+        val t = "Pi is about 3.14 today. The second sentence is here. And the third one ends now."
+        assertEquals(listOf("Pi is about 3.14 today.", "The second sentence is here.", "And the third one ends now."), texts(TtsText.Cut.EN_PERIOD, t))
+        // 中文句号不切
+        assertEquals(listOf(story), texts(TtsText.Cut.EN_PERIOD))
+    }
+
+    @Test fun customPause() {
+        val out = TtsText.cut("第一段的第一句话在这里。\n第二段的第一句话在这里。第二段第二句也够长了。", TtsText.Cut.PUNCT, pauseMs = 800)
+        assertEquals(listOf(800 + TtsText.PARAGRAPH_EXTRA_MS, 800, 0), out.map { it.pauseAfterMs })
+        assertTrue(TtsText.cut(story, TtsText.Cut.PUNCT, pauseMs = 0).all { it.pauseAfterMs == 0 })
+        assertEquals(listOf(TtsText.PARAGRAPH_EXTRA_MS, 0), TtsText.cut("第一段的第一句话在这里。\n第二段的第一句话在这里。", TtsText.Cut.PUNCT, pauseMs = -5).map { it.pauseAfterMs })
+    }
+
+    @Test fun shortPiecesMergeInEveryMode() {
+        for (m in TtsText.Cut.values()) {
+            val out = TtsText.cut("好。今天天气不错我们出去走走吧。行。", m)
+            out.forEach { assertTrue("$m ${it.text}", TtsText.units(it.text) >= 6) }
+        }
+    }
+
+    @Test fun leadSplitRespectsPause() {
+        val out = TtsText.leadSplit(TtsText.cut("傍晚的风从山口吹过来，远处的云慢慢染成了金色。", TtsText.Cut.PUNCT), pauseMs = 50)
+        assertEquals(50, out[0].pauseAfterMs)
+    }
 }

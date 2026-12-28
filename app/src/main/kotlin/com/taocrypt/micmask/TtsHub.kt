@@ -31,6 +31,9 @@ object TtsHub {
         val mingNpu: Boolean = false,
         /** GSV 首段切短先出（[TtsText.leadSplit]），首块更快 */
         val leadChunk: Boolean = true,
+        /** 切句方式（C2-20）与段间停顿 */
+        val cut: TtsText.Cut = TtsText.Cut.DEFAULT,
+        val pauseMs: Int = TtsText.PAUSE_MS,
     ) {
         companion object {
             fun fromPrefs(ctx: Context): Opts {
@@ -45,6 +48,7 @@ object TtsHub {
                     mingVoice = p.getString("ttsMingVoice", MingVoices.BUILTIN) ?: MingVoices.BUILTIN,
                     mingNpu = p.getBoolean("ttsMingNpu", false),
                     leadChunk = p.getBoolean("ttsLeadChunk", true),
+                    cut = TtsText.Cut.of(p.getString("ttsCut", null)), pauseMs = p.getInt("ttsPauseMs", TtsText.PAUSE_MS),
                 )
             }
         }
@@ -126,10 +130,13 @@ object TtsHub {
         }
         // 含汉字就做数字规范化（只改数字、单位、日期，英文原样）：Ming 直接读阿拉伯数字会念错（沙盒实测「2026年12月27日」读成乱码）
         val norm = if (be.latinOk && text.none { it in '\u4e00'..'\u9fff' }) text else TtsText.normalize(text)
-        val cutSegs = TtsText.split(norm, maxUnits = be.maxSegmentUnits)
+        // 默认按标点切、每段不超过后端建议长度；用户选了别的切句方式时上限放宽到引擎能接受的长度
+        val maxUnits = if (o.cut == TtsText.Cut.PUNCT) be.maxSegmentUnits else be.hardMaxUnits
+        val cutSegs = TtsText.cut(norm, o.cut, maxUnits = maxUnits, pauseMs = o.pauseMs)
             .filter { seg -> if (be.latinOk) seg.text.any { it.isLetterOrDigit() } else seg.text.any { it in '\u4e00'..'\u9fff' } }
         // GSV 整段合成、不能段内流式：首段切出一个短块先合成先播（C2-19），首块时间约正比于首段长度
-        val segs = if (o.backend == GSV && o.leadChunk) TtsText.leadSplit(cutSegs) else cutSegs
+        val segs = if (o.backend == GSV && o.leadChunk && o.cut != TtsText.Cut.NONE)
+            TtsText.leadSplit(cutSegs, pauseMs = minOf(TtsText.LEAD_PAUSE_MS, o.pauseMs.coerceAtLeast(0))) else cutSegs
         if (segs.isEmpty()) {
             error(if (be.latinOk) tr("文本里没有可读的内容")
                   else tr("文本里没有可读的汉字。端侧 G2P 只支持中文，英文和 emoji 会被丢掉 —— 请改成中文再合成。"))
@@ -137,6 +144,7 @@ object TtsHub {
         val n = segs.size
         val baseSeed = TtsSeed.base(o.seedLocked, o.seed)
         sb.append(tr("后端 {0}，分 {1} 段，种子 {2}\n", be.id.substringBefore(':', be.id), n, baseSeed))
+        sb.append(tr("切句 {0}，段间停顿 {1} ms\n", o.cut.id, o.pauseMs))
         L.i("tts> ${be.id} 分 $n 段，种子 $baseSeed：" + segs.joinToString(" | ") { it.text })
 
         val sr = be.sampleRate

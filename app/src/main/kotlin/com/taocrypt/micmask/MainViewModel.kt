@@ -59,6 +59,9 @@ data class TtsUi(
     val streamPlay: Boolean = true,
     val streaming: Boolean = false,
     val firstChunkMs: Long = 0L,
+    /** C2-20：切句方式 id（[TtsText.Cut]）与段间停顿（毫秒） */
+    val cut: String = TtsText.Cut.DEFAULT.id,
+    val pauseMs: Int = TtsText.PAUSE_MS,
 )
 
 data class FileVcUi(
@@ -723,7 +726,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 httpLan = prefs.getBoolean("ttsHttpLan", false), httpToken = prefs.getString("ttsHttpToken", "") ?: "",
                 mingVoice = prefs.getString("ttsMingVoice", MingVoices.BUILTIN) ?: MingVoices.BUILTIN,
                 mingNpu = prefs.getBoolean("ttsMingNpu", false),
-                leadChunk = prefs.getBoolean("ttsLeadChunk", true), streamPlay = prefs.getBoolean("ttsStreamPlay", true)),
+                leadChunk = prefs.getBoolean("ttsLeadChunk", true), streamPlay = prefs.getBoolean("ttsStreamPlay", true),
+                cut = TtsText.Cut.of(prefs.getString("ttsCut", null)).id, pauseMs = prefs.getInt("ttsPauseMs", TtsText.PAUSE_MS)),
             qqAutoSend = prefs.getBoolean("qqAutoSend", false),
             // 默认外放：耳机通路已实测证伪（耳机麦收不到喇叭声）
             qqHeadsetMode = prefs.getBoolean("qqHeadsetMode", false),).let { __u -> __u.copy(fv = __u.fv.copy(fileSvcSel = prefs.getString(SvcModels.PREF_SEL, null),
@@ -6668,8 +6672,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             backend = s.ts.backend, voice = s.ttsEmotion, seedLocked = s.ts.seedLocked, seed = s.ts.seed,
             temperature = s.ttsTemperature, topK = s.ttsTopK, topP = s.ttsTopP, repetition = s.ttsRepetition,
             remote = s.ts.remote, mingVoice = s.ts.mingVoice, mingNpu = s.ts.mingNpu,
-            leadChunk = s.ts.leadChunk,
+            leadChunk = s.ts.leadChunk, cut = TtsText.Cut.of(s.ts.cut), pauseMs = s.ts.pauseMs,
         )
+    }
+
+    fun setTtsCut(id: String) {
+        val c = TtsText.Cut.of(id)
+        prefs.edit().putString("ttsCut", c.id).apply()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(cut = c.id))
+    }
+
+    fun setTtsPause(ms: Int) {
+        val v = ms.coerceIn(0, 2000)
+        prefs.edit().putInt("ttsPauseMs", v).apply()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(pauseMs = v))
     }
 
     /** TTS 页边生成边播的播放器（C2-19）；一次合成一个 */
