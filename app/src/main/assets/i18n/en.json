@@ -3508,7 +3508,7 @@
   "温控最高 {0}，电量 {1}% → {2}%": "Max thermal status {0}, battery {1}% → {2}%",
   "还没有基准结果": "No benchmark results yet",
   "基准模式": "Benchmark mode",
-  "依次测 GPT-SoVITS、Ming（先建音色）、Ming+骁龙 NPU：每条语料预热 1 次 + 测 3 次取中位数。先把两个模型和 Ming 建音色模型下好。全程约 20–40 分钟，屏幕保持常亮，别切后台。": "Tests GPT-SoVITS, Ming (after creating a voice) and Ming + Snapdragon NPU: 1 warmup + 3 measured runs per text, median reported. Download both models and the Ming voice-creation models first. Takes about 20–40 minutes; the screen stays on, keep the app in the foreground.",
+  "依次测 GPT-SoVITS、Ming（先建音色；NPU 开关打开时走本机 NPU，不可用则跳过、不跑 CPU 基线）：每条语料预热 1 次 + 测 3 次取中位数。先把两个模型和 Ming 建音色模型下好。全程约 20–40 分钟，屏幕保持常亮，别切后台。": "Tests GPT-SoVITS and Ming (after creating a voice; with the NPU toggle on, Ming runs on this device's NPU, or is skipped with no CPU baseline if unavailable): 1 warmup + 3 measured runs per text, median reported. Download both models and the Ming voice-creation models first. Takes about 20–40 minutes; the screen stays on, keep the app in the foreground.",
   "线程数": "Threads",
   "开始基准": "Start benchmark",
   "打包分享结果": "Share results (zip)",

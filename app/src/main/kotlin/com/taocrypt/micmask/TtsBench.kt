@@ -26,7 +26,7 @@ import java.util.zip.ZipOutputStream
  * 每后端单独的峰值 VmHWM（每个后端开始前写 /proc/self/clear_refs 清零，清不掉时如实记为累计值），
  * 每次测量前后的 thermal status 与电量，机型 / SoC / SDK / ORT 版本。
  * Ming 先用内置参考音频 lingguang.wav 在端上建音色（单独记编码耗时与峰值，一次性开销），再用这个音色跑基准；
- * 骁龙且装了 NPU 组件时多跑 ming_npu，天玑（Android 12+）多跑 ming_mtk_npu（LiteRT），其他机器记跳过原因；
+ * Ming 行跑在哪由页面 NPU 开关选：关 = CPU（ming），开 = 本机 NPU（骁龙 ming_npu / 天玑 ming_mtk_npu），开但不可用记跳过原因；
  * NPU 行若实际回退 CPU（校验没过等），记错误不记数，避免把 CPU 数字记成 NPU。
  *
  * 结果：<外部目录>/bench/<时间>/bench.json + 每条 WAV（中位那次）；[zip] 再加日志打成一个 zip 供分享。
@@ -205,18 +205,17 @@ object TtsBench {
         root.put("ming_clone", clone)
         if (clone.has("encode_ms")) sum.append(tr("Ming 建音色：{0} ms，峰值 {1} MiB\n", clone.optLong("encode_ms"), clone.optLong("peak_vmhwm_mib")))
         val ming = common.copy(backend = TtsHub.MING, mingVoice = mingVoice)
-        backends.put(runBackend(ctx, "ming", ming, listOf(ZH_SHORT, ZH_LONG, EN_SHORT), threads, outDir, onLine).put("voice", mingVoice))
-
-        // 3. Ming + 骁龙 NPU（其他机器记跳过原因）
-        val npuWhy = MingNpu.unavailable(ctx)
-        backends.put(if (npuWhy != null) JSONObject().put("backend", "ming_npu").put("skipped", npuWhy)
-            else runBackend(ctx, "ming_npu", ming.copy(mingNpu = true), listOf(ZH_SHORT, ZH_LONG), threads, outDir, onLine, expectNpuMarker = "骁龙 NPU"))
-
-        // 4. Ming + 天玑 NPU（LiteRT；非天玑 / Android<12 记跳过原因）。
-        //    首次跑时加载里含写图（约 390 MB）+ 设备编译，load_ms 会比较大，如实记。
-        val mtkWhy = MingMtkNpu.unavailable(ctx)
-        backends.put(if (mtkWhy != null) JSONObject().put("backend", "ming_mtk_npu").put("skipped", mtkWhy)
-            else runBackend(ctx, "ming_mtk_npu", ming.copy(mingNpu = true), listOf(ZH_SHORT, ZH_LONG), threads, outDir, onLine, expectNpuMarker = "天玑 NPU"))
+        // Ming 行跑在哪由页面 NPU 开关选（和手动合成同一个开关）：关 = CPU ming，开 = 本机 NPU
+        //（骁龙 ming_npu / 天玑 ming_mtk_npu，MingBackend 内部按芯片分发），语料三种情况都是 zh-short / zh-long / en-short；
+        // 开但本机不可用记跳过，不回退 CPU 跑。首次跑 NPU 时的写图/编译耗时记进该行 load_ms，如实记。
+        val snap = MingNpu.supported()
+        val mtk = CpuPin.mediaTek
+        // neither-chip（非骁龙非天玑）时行名仍记 ming 并用 unavailableAny 的口径给原因，不冒名天玑
+        val mingLabel = when { !base.mingNpu -> "ming"; snap -> "ming_npu"; mtk -> "ming_mtk_npu"; else -> "ming" }
+        val npuSkipWhy = if (!base.mingNpu) null else when { snap -> MingNpu.unavailable(ctx); mtk -> MingMtkNpu.unavailable(ctx); else -> MingNpu.unavailableAny(ctx) }
+        val mingMarker = if (!base.mingNpu) null else if (snap) "骁龙 NPU" else if (mtk) "天玑 NPU" else null
+        if (npuSkipWhy != null) backends.put(JSONObject().put("backend", mingLabel).put("skipped", npuSkipWhy).put("voice", mingVoice))
+        else backends.put(runBackend(ctx, mingLabel, ming.copy(mingNpu = base.mingNpu), listOf(ZH_SHORT, ZH_LONG, EN_SHORT), threads, outDir, onLine, expectNpuMarker = mingMarker).put("voice", mingVoice))
 
         root.put("backends", backends).put("state_end", state(ctx)).put("finished", SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()))
         // 全程最高温控等级

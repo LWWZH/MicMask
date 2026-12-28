@@ -671,7 +671,7 @@ private fun BenchCard(st: UiState, vm: MainViewModel) {
     SmallTitle(tr("基准模式"))
     Card(Modifier.fillMaxWidth().padding(Pad2)) {
         Column(Modifier.padding(16.dp)) {
-            Text(tr("依次测 GPT-SoVITS、Ming（先建音色）、Ming+骁龙 NPU：每条语料预热 1 次 + 测 3 次取中位数。先把两个模型和 Ming 建音色模型下好。全程约 20–40 分钟，屏幕保持常亮，别切后台。"),
+            Text(tr("依次测 GPT-SoVITS、Ming（先建音色；NPU 开关打开时走本机 NPU，不可用则跳过、不跑 CPU 基线）：每条语料预热 1 次 + 测 3 次取中位数。先把两个模型和 Ming 建音色模型下好。全程约 20–40 分钟，屏幕保持常亮，别切后台。"),
                 fontSize = 13.sp, color = Dim)
             LabeledSlider(tr("线程数"), "${t.benchThreads}", null, t.benchThreads.toFloat(), 1f..8f, 6) { vm.setBenchThreads(it.roundToInt()) }
             if (t.bench.isNotBlank()) Text(t.bench, Modifier.padding(top = 8.dp), fontSize = 12.sp)
