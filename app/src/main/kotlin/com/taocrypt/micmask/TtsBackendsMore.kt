@@ -1,6 +1,8 @@
 package com.taocrypt.micmask
 
+import ai.onnxruntime.OrtEnvironment
 import android.content.Context
+import micmask.core.FlowRunner
 import micmask.core.MingEngine
 import micmask.core.MingBenchFiles
 import micmask.core.MingPrompt
@@ -51,8 +53,21 @@ class MingBackend(private val ctx: Context, private val npu: Boolean = false) : 
         engine = e
         var npuInfo = ""
         if (npu) {
-            val o = runCatching { MingNpu.open(ctx, e.flowCpu!!) }.onFailure { L.e("Ming NPU 打开失败", it) }.getOrNull()
-            if (o != null) { e.flowNpu = o.session; npuSession = o.session; npuInfo = "; " + o.desc } else npuInfo = "; NPU 不可用，flow 用 CPU"
+            // 按芯片分发：骁龙走 QNN（MingNpu），天玑走 LiteRT（MingMtkNpu）；都包成 FlowRunner 注入引擎
+            val onNpuErr: (Throwable) -> Unit = { L.e("Ming NPU 打开失败", it) }
+            if (QnnPack.deviceArch() != null) {
+                val o = runCatching { MingNpu.open(ctx, e.flowCpu!!) }.onFailure(onNpuErr).getOrNull()
+                if (o != null) {
+                    val w = withCpuFallback(o.runner, e.flowCpu!!, "骁龙 NPU")
+                    e.flowRunner = w; npuSession = o.session; flowRunner = w; npuInfo = "; " + o.desc
+                } else npuInfo = "; NPU 不可用，flow 用 CPU"
+            } else if (MingMtkNpu.supported()) {
+                val o = runCatching { MingMtkNpu.open(ctx, e.flowCpu!!) }.onFailure(onNpuErr).getOrNull()
+                if (o != null) {
+                    val w = withCpuFallback(o, e.flowCpu!!, "天玑 NPU")
+                    e.flowRunner = w; flowRunner = w; npuCloser = o; npuInfo = "; " + o.desc
+                } else npuInfo = "; NPU 不可用，flow 用 CPU"
+            } else npuInfo = "; NPU 不可用，flow 用 CPU"
         }
         return "tokenizer ${tTok}ms; $info$npuInfo"
     }
@@ -73,20 +88,50 @@ class MingBackend(private val ctx: Context, private val npu: Boolean = false) : 
         val t0 = System.currentTimeMillis()
         val p = MingPrompt.build(t, refText, req.text, v.frames)
         val tokMs = System.currentTimeMillis() - t0
+        val fbBefore = npuFallbackCount.get()
         val (wav, tm) = e.synthesize(p, v, req.seed, onFrame = onStep, onAudio = onAudio)
         val st = linkedMapOf("tokenize" to tokMs, "embed" to tm.embedMs, "prefill" to tm.prefillMs,
             "AR" to (tm.flowMs + tm.aggMs + tm.decodeMs), "flow" to tm.flowMs, "aggregator" to tm.aggMs, "decode" to tm.decodeMs,
             "vocoder" to tm.vocoderMs)
+        // 单帧回退 CPU 的次数（借 stageMs 通道记数，不是毫秒）：基准据此判断这段是不是纯 NPU 口径
+        val fbDelta = npuFallbackCount.get() - fbBefore
+        if (fbDelta > 0) st["npu_fallback_frames"] = fbDelta.toLong()
         return TtsSegmentResult(wav, tm.frames, st, System.currentTimeMillis() - t0)
     }
 
+    /** 本次 load 后 NPU 单帧失败、改用 CPU 的帧数（见 [withCpuFallback]） */
+    private val npuFallbackCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
+     * 给 NPU runner 包一层单帧兜底：这一帧 NPU 调用抛异常（LiteRT invoke 失败、输出非有限值等）就用
+     * CPU 的同一张 flow 图算这一帧，不整段失败。回退计数进 [npuFallbackCount]，首帧和每 20 帧写一条日志；
+     * CPU 那帧再失败就照常抛出。基准的纯 NPU 口径由 TtsBench 按 npu_fallback_frames 判断，不认这种混合数据。
+     */
+    private fun withCpuFallback(primary: FlowRunner, cpu: ai.onnxruntime.OrtSession, label: String): FlowRunner {
+        val cpuRunner = MingNpu.OrtRunner(OrtEnvironment.getEnvironment(), cpu)
+        return FlowRunner { noise, cond, hist, cfg ->
+            try { primary.run(noise, cond, hist, cfg) }
+            catch (t: Exception) {
+                val n = npuFallbackCount.incrementAndGet()
+                if (n == 1 || n % 20 == 0) L.w("Ming flow（$label）单帧失败，第 $n 帧回退 CPU，本帧改用 CPU：${t.message}")
+                cpuRunner.run(noise, cond, hist, cfg)
+            }
+        }
+    }
+
     private var npuSession: ai.onnxruntime.OrtSession? = null
+    private var flowRunner: FlowRunner? = null
+    /** 天玑路径的会话自带环境/模型（LiteRT），关它；骁龙路径的会话由 npuSession 关 */
+    private var npuCloser: java.io.Closeable? = null
     /** flow 实际在 NPU 上 */
-    val onNpu get() = npuSession != null
+    val onNpu get() = flowRunner != null
 
     override fun close() {
-        engine?.flowNpu = null
+        engine?.flowRunner = null
+        runCatching { npuCloser?.close() }; npuCloser = null
         runCatching { npuSession?.close() }; npuSession = null
+        flowRunner = null
+        npuFallbackCount.set(0)
         engine?.close(); engine = null; tok = null; voice = null
     }
 }

@@ -6381,7 +6381,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setMingNpu(v: Boolean) {
         prefs.edit().putBoolean("ttsMingNpu", v).apply()
         _state.value = _state.value.copy(ts = _state.value.ts.copy(mingNpu = v))
-        if (v) MingNpu.unavailable(ctx)?.let { _state.value = _state.value.copy(toast = it) }
+        if (v) MingNpu.unavailableAny(ctx)?.let { _state.value = _state.value.copy(toast = it) }
     }
 
     fun setMingVoice(name: String) {

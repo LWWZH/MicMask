@@ -1,8 +1,12 @@
 package micmask.core
 
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
+import java.nio.FloatBuffer
 
 /**
  * 需要模型：MING_DIR=<ming-3.0-tts-0.5b-onnx 目录> ./gradlew :core:test --tests micmask.core.MingEngineTest
@@ -46,5 +50,48 @@ class MingEngineTest {
         println("text「$text」${"%.2f".format(wav.size / MingEngine.SAMPLE_RATE.toDouble())} s  $t")
         Wav.write(File(out, "from_text.wav"), wav, MingEngine.SAMPLE_RATE)
         e.close()
+    }
+
+    /**
+     * FlowRunner 路径（骁龙 QNN / 天玑 LiteRT 都走这里）：用同一个 ORT flow 会话包成 FlowRunner，
+     * 与 CPU 路径同种子同提示词合成，波形应逐样本相同（runner 只换调用方式，不换数值）；
+     * 流式回调那条分支（onAudio）也走一遍，拼接结果同样应相同。
+     */
+    @Test fun synthesizesViaFlowRunner() {
+        val dir = System.getenv("MING_DIR")?.let(::File)
+        assumeTrue("未设 MING_DIR，跳过", dir != null && dir.isDirectory)
+        val bench = File(System.getProperty("user.dir")).resolve("../app/src/debug/assets/ming_bench").canonicalFile
+        val voice = File(bench, "voice.bin").inputStream().use(MingBenchFiles::readVoice)
+        val p = File(bench, "zh_short.ids").inputStream().use(MingBenchFiles::readPrompt)
+        val e = MingEngine(dir!!)
+        println(e.load(threads = 2))
+        try {
+            val (wavCpu, tCpu) = e.synthesize(p, voice, seed = 1895)
+            val env = OrtEnvironment.getEnvironment()
+            val cpu = e.flowCpu!!
+            e.flowRunner = FlowRunner { noise, cond, hist, cfg ->
+                fun t(a: FloatArray, vararg shape: Long) = OnnxTensor.createTensor(env, FloatBuffer.wrap(a), shape)
+                val ins = mapOf(
+                    "noise" to t(noise, 1, 1, 64), "cond" to t(cond, 1, 1, 896),
+                    "latent_history" to t(hist, 1, 1, 64), "cfg_scale" to t(floatArrayOf(cfg)),
+                )
+                try { cpu.run(ins).use { r -> val b = (r.get(0) as OnnxTensor).floatBuffer; FloatArray(b.remaining()).also { b.get(it) } } }
+                finally { ins.values.forEach { it.close() } }
+            }
+            val (wavRunner, tRunner) = e.synthesize(p, voice, seed = 1895)
+            assertTrue("帧数不同：CPU ${tCpu.frames} vs runner ${tRunner.frames}", tCpu.frames == tRunner.frames)
+            assertTrue("runner 路径波形与 CPU 不同", wavCpu.contentEquals(wavRunner))
+            // 流式分支：onAudio 拼出的波形应等于整段结果
+            val pieces = ArrayList<FloatArray>()
+            val (wavStream, tStream) = e.synthesize(p, voice, seed = 1895, onAudio = { pieces += it })
+            assertTrue("流式帧数不同", tStream.frames == tRunner.frames)
+            assertTrue("流式 runner 波形与 CPU 不同", wavCpu.contentEquals(wavStream))
+            val joined = FloatArray(pieces.sumOf { it.size }).also { a -> var o = 0; for (x in pieces) { System.arraycopy(x, 0, a, o, x.size); o += x.size } }
+            assertTrue("流式分块拼接与整段不同", wavCpu.contentEquals(joined))
+            println("flowRunner 路径：帧数 ${tRunner.frames}，与 CPU 波形逐样本相同（含流式）")
+        } finally {
+            e.flowRunner = null
+            e.close()
+        }
     }
 }

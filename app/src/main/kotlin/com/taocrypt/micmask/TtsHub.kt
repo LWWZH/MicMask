@@ -27,7 +27,7 @@ object TtsHub {
         val remote: TtsRemoteConfig = TtsRemoteConfig(),
         /** Ming 音色名（[MingVoices]） */
         val mingVoice: String = MingVoices.BUILTIN,
-        /** Ming 的 flow_head 走骁龙 NPU（实验） */
+        /** Ming 的 flow_head 走 NPU（实验；骁龙 QNN / 天玑 LiteRT，按芯片分发） */
         val mingNpu: Boolean = false,
         /** GSV 首段切短先出（[TtsText.leadSplit]），首块更快 */
         val leadChunk: Boolean = true,

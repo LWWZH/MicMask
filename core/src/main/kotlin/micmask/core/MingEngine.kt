@@ -13,6 +13,15 @@ import java.nio.LongBuffer
 import java.util.Random
 
 /**
+ * flow_head 的可替换实现（CPU ORT 之外的同输入输出后端，如骁龙 QNN / 天玑 LiteRT）。
+ * 纯 FloatArray 接口：core 不依赖 LiteRT，App 侧把 CompiledModel 包成这个接口注入。
+ * [run]：noise[64]、cond[896]、hist[64]、cfg → latent[64]。
+ */
+fun interface FlowRunner {
+    fun run(noise: FloatArray, cond: FloatArray, hist: FloatArray, cfg: Float): FloatArray
+}
+
+/**
  * Ming-3.0-tts-0.5B 端侧推理（ONNX，KuroiSenko/ming-3.0-tts-0.5b-onnx @761bd0dc，MIT；
  * 上游 inclusionAI/Ming-3.0-tts-0.5B，MIT）。路线第 8 步的引擎核心，当前用于真机基准。
  *
@@ -96,8 +105,11 @@ class MingEngine(private val dir: File, private val wantBatch: Boolean = System.
 
     val loaded get() = decode != null && flow != null && agg != null && vocoder != null
 
-    /** NPU 上的 flow_head（同输入输出，由 App 侧 MingNpu 打开并校验）；为 null 时用 CPU 的 4 位图。调用方负责关闭。 */
-    @Volatile var flowNpu: OrtSession? = null
+    /**
+     * NPU 上的 flow_head（同输入输出，由 App 侧打开并校验：骁龙 MingNpu 的 ORT 会话包装、
+     * 或天玑 MingMtkNpu 的 LiteRT 包装）；为 null 时用 CPU 的 4 位图。调用方负责关闭。
+     */
+    @Volatile var flowRunner: FlowRunner? = null
     /** CPU 的 flow_head，供 NPU 校验对比 */
     val flowCpu: OrtSession? get() = flow
 
@@ -156,7 +168,8 @@ class MingEngine(private val dir: File, private val wantBatch: Boolean = System.
         check(loaded) { "Ming 未加载" }
         val t = Timings(); val tAll = System.currentTimeMillis()
         val rng = Random(seed)
-        val dec = decode!!; val fl = flowNpu ?: flow!!; val ag = agg!!
+        val dec = decode!!; val fl = flow!!; val ag = agg!!
+        val runner = flowRunner
 
         // 1. 嵌入：token → 说话人槽 → 参考 latent 槽
         var t0 = System.currentTimeMillis()
@@ -238,42 +251,70 @@ class MingEngine(private val dir: File, private val wantBatch: Boolean = System.
                 if (t.firstAudioMs == 0L) t.firstAudioMs = System.currentTimeMillis() - tAll
                 onAudio?.invoke(piece)
             }
-            var hist: OnnxTensor = f32(v.lat.copyOfRange((v.frames - 1) * LATENT, v.frames * LATENT), 1, 1, LATENT.toLong())
+            // latent_history：一开始是参考 latent 的最后一帧，之后是上一帧 flow 输出。
+            // CPU 路径全程用张量（hist / histRes 持有）；runner 路径用 FloatArray（histArr），
+            // 喂 aggregator 时临时包成张量（sampledOut），aggregator 跑完即关。
+            var histArr = v.lat.copyOfRange((v.frames - 1) * LATENT, v.frames * LATENT)
+            var hist: OnnxTensor? = if (runner == null) f32(histArr, 1, 1, LATENT.toLong()) else null
             var histRes: OrtSession.Result? = null
-            val cfgT = f32(floatArrayOf(cfg))
+            val cfgT = if (runner == null) f32(floatArrayOf(cfg)) else null
+            // runner 路径下本帧喂 aggregator 的临时张量：aggregator 跑完（或判停）就关并清掉；
+            // onFrame / vocode / aggregator 中途抛异常时由下面 finally 关（CPU 路径由 histRes 持有，不走这条）
+            var pendingOut: OnnxTensor? = null
             var cur = n
             try {
                 for (f in 0 until maxFrames) {
                     val r = kv!!
                     t0 = System.currentTimeMillis()
-                    val noise = f32(FloatArray(LATENT) { rng.nextGaussian().toFloat() }, 1, 1, LATENT.toLong())
-                    val fr = noise.use {
-                        fl.run(mapOf("noise" to noise, "cond" to (r.get(0) as OnnxTensor), "latent_history" to hist, "cfg_scale" to cfgT))
+                    val sampledArr: FloatArray
+                    val sampledOut: OnnxTensor
+                    var fr: OrtSession.Result? = null
+                    if (runner != null) {
+                        val noiseArr = FloatArray(LATENT) { rng.nextGaussian().toFloat() }
+                        sampledArr = runner.run(noiseArr, floats(r.get(0) as OnnxTensor), histArr, cfg)
+                        require(sampledArr.size == LATENT) { "FlowRunner 输出 ${sampledArr.size} ≠ $LATENT" }
+                        sampledOut = f32(sampledArr.copyOf(), 1, 1, LATENT.toLong())
+                        pendingOut = sampledOut
+                    } else {
+                        val noise = f32(FloatArray(LATENT) { rng.nextGaussian().toFloat() }, 1, 1, LATENT.toLong())
+                        fr = noise.use {
+                            fl.run(mapOf("noise" to noise, "cond" to (r.get(0) as OnnxTensor), "latent_history" to hist!!, "cfg_scale" to cfgT!!))
+                        }
+                        sampledOut = fr.get(0) as OnnxTensor
+                        sampledArr = floats(sampledOut)
                     }
                     t.flowMs += System.currentTimeMillis() - t0
-                    val sampled = fr.get(0) as OnnxTensor
-                    lats.add(floats(sampled))
-                    histRes?.close() ?: hist.close()
-                    hist = sampled; histRes = fr
+                    lats.add(sampledArr)
+                    if (runner != null) {
+                        histArr = sampledArr
+                    } else {
+                        histRes?.close() ?: hist?.close()
+                        hist = sampledOut; histRes = fr
+                    }
                     t.frames = f + 1
                     onFrame?.invoke(f + 1)
 
                     val stop = floats(r.get(1) as OnnxTensor)
                     val pStop = 1.0 / (1.0 + Math.exp((stop[0] - stop[1]).toDouble()))
-                    if (pStop > 0.5 && f > 3) break
+                    if (pStop > 0.5 && f > 3) {
+                        pendingOut?.close(); pendingOut = null
+                        break
+                    }
                     // 流式：喂入 n 帧时前 n-1 帧已定稿
                     if (onAudio != null && lats.size - 1 >= target) { emit(vocode(), lats.size - 1); target *= 2 }
 
                     t0 = System.currentTimeMillis()
-                    val ar = ag.run(mapOf("latent" to sampled))
+                    val ar = ag.run(mapOf("latent" to sampledOut))
                     t.aggMs += System.currentTimeMillis() - t0
+                    pendingOut?.close(); pendingOut = null
                     t0 = System.currentTimeMillis()
                     ar.use { kv = step(it.get(0) as OnnxTensor, cur) }
                     t.decodeMs += System.currentTimeMillis() - t0
                     cur++
                 }
             } finally {
-                cfgT.close(); histRes?.close() ?: hist.close()
+                pendingOut?.close()
+                cfgT?.close(); histRes?.close() ?: hist?.close()
             }
 
             // 4. 声码器（流式时送出剩余部分）

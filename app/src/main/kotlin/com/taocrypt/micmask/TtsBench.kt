@@ -26,7 +26,8 @@ import java.util.zip.ZipOutputStream
  * 每后端单独的峰值 VmHWM（每个后端开始前写 /proc/self/clear_refs 清零，清不掉时如实记为累计值），
  * 每次测量前后的 thermal status 与电量，机型 / SoC / SDK / ORT 版本。
  * Ming 先用内置参考音频 lingguang.wav 在端上建音色（单独记编码耗时与峰值，一次性开销），再用这个音色跑基准；
- * 骁龙且装了 NPU 组件时多跑一组 Ming + NPU，其他机器（天玑等）记跳过原因。
+ * 骁龙且装了 NPU 组件时多跑 ming_npu，天玑（Android 12+）多跑 ming_mtk_npu（LiteRT），其他机器记跳过原因；
+ * NPU 行若实际回退 CPU（校验没过等），记错误不记数，避免把 CPU 数字记成 NPU。
  *
  * 结果：<外部目录>/bench/<时间>/bench.json + 每条 WAV（中位那次）；[zip] 再加日志打成一个 zip 供分享。
  */
@@ -81,6 +82,7 @@ object TtsBench {
             .put("abi", Build.SUPPORTED_ABIS.joinToString(",")).put("cores", Runtime.getRuntime().availableProcessors())
             .put("ram_mib", mi.totalMem shr 20)
             .put("ort", runCatching { ai.onnxruntime.OrtEnvironment.getEnvironment().version }.getOrDefault("?"))
+            .put("litert", MingMtkNpu.LITERT_VERSION).put("mtk_npu_supported", MingMtkNpu.supported())
             .put("app", "${ctx.packageName} $ver").put("git", BuildConfig.GIT_HEAD).put("build", BuildConfig.BUILD_STAMP).put("build_type", BuildConfig.BUILD_TYPE)
             .put("threads", threads).put("ep", "CPU").put("opt", "ALL_OPT").put("seed", SEED)
             .put("protocol", "1 warmup + $RUNS measured, median")
@@ -118,7 +120,7 @@ object TtsBench {
 
     // ------------------------------------------------------------------ 主流程
 
-    private fun runBackend(ctx: Context, label: String, o: TtsHub.Opts, cases: List<Case>, threads: Int, outDir: File, onLine: (String) -> Unit): JSONObject {
+    private fun runBackend(ctx: Context, label: String, o: TtsHub.Opts, cases: List<Case>, threads: Int, outDir: File, onLine: (String) -> Unit, expectNpuMarker: String? = null): JSONObject {
         val j = JSONObject().put("backend", label)
         TtsHub.unavailable(ctx, o)?.let { return j.put("skipped", it) }
         TtsHub.release(); TtsHub.cache.clear(); System.gc()
@@ -132,12 +134,22 @@ object TtsBench {
                 val b = state(ctx)
                 // 走流式回调（Ming 边合成边出块），首块按真实送出时间算；RTF 含流式的 vocoder 额外开销
                 val r = TtsHub.synthesize(ctx, c.text, o, threads = threads, onAudio = { _, _ -> })
-                if (r.loadMs > 0 && loadMs < 0) { loadMs = r.loadMs; loadLog = r.log.lineSequence().firstOrNull() ?: "" }
+                if (r.loadMs > 0 && loadMs < 0) loadMs = r.loadMs
+                // 加载行从任一次成功合成的日志里找（不只看 loadMs 的那次）：某次预热加载完才抛错时，下一次成功的日志没有加载行，
+                // 但再下一次若触发了重新加载也能补上；始终找不到就按 NPU 未生效处理（见下面检查）
+                if (loadLog.isBlank()) r.log.lineSequence().firstOrNull { it.contains("引擎加载") }?.let { loadLog = it }
                 return Run(r, b, state(ctx))
             }
             val cj = runCatching {
                 val warm = one(tr("预热"))
+                // NPU 行必须真在 NPU 上：加载日志里没有对应厂商的 NPU 描述（包括根本没找到加载行）就是回退了 CPU，记错误不记数
+                if (expectNpuMarker != null && !loadLog.contains(expectNpuMarker))
+                    error("NPU 未生效（加载日志无「$expectNpuMarker」），已回退 CPU")
                 val runs = (1..RUNS).map { one("$it/$RUNS") }
+                // 单帧回退过 CPU 的数据也不是纯 NPU 口径（MingBackend 的 npu_fallback_frames 计数）：同样记错误不记数
+                val fbFrames = (listOf(warm) + runs).sumOf { it.r.stageMs["npu_fallback_frames"] ?: 0L }
+                if (expectNpuMarker != null && fbFrames > 0)
+                    error("NPU 未生效（$fbFrames 帧回退 CPU，不作纯 NPU 口径）")
                 val mid = runs.sortedBy { it.r.synthMs }[runs.size / 2]
                 File(outDir, "${label}_${c.id}.wav").writeBytes(WavBytes.encode16(peakNorm(mid.r.audio), mid.r.sampleRate))
                 caseJson(c, warm, runs).put("log", mid.r.log)
@@ -198,7 +210,13 @@ object TtsBench {
         // 3. Ming + 骁龙 NPU（其他机器记跳过原因）
         val npuWhy = MingNpu.unavailable(ctx)
         backends.put(if (npuWhy != null) JSONObject().put("backend", "ming_npu").put("skipped", npuWhy)
-            else runBackend(ctx, "ming_npu", ming.copy(mingNpu = true), listOf(ZH_SHORT, ZH_LONG), threads, outDir, onLine))
+            else runBackend(ctx, "ming_npu", ming.copy(mingNpu = true), listOf(ZH_SHORT, ZH_LONG), threads, outDir, onLine, expectNpuMarker = "骁龙 NPU"))
+
+        // 4. Ming + 天玑 NPU（LiteRT；非天玑 / Android<12 记跳过原因）。
+        //    首次跑时加载里含写图（约 390 MB）+ 设备编译，load_ms 会比较大，如实记。
+        val mtkWhy = MingMtkNpu.unavailable(ctx)
+        backends.put(if (mtkWhy != null) JSONObject().put("backend", "ming_mtk_npu").put("skipped", mtkWhy)
+            else runBackend(ctx, "ming_mtk_npu", ming.copy(mingNpu = true), listOf(ZH_SHORT, ZH_LONG), threads, outDir, onLine, expectNpuMarker = "天玑 NPU"))
 
         root.put("backends", backends).put("state_end", state(ctx)).put("finished", SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()))
         // 全程最高温控等级

@@ -72,8 +72,8 @@ object TtsSelfTest {
         TtsHub.release()
         root.put("backends", backends)
 
-        // Ming + 骁龙 NPU：开 / 关各跑一次短中文对比
-        if (MingAssetStore.ready(ctx) && MingNpu.unavailable(ctx) == null) {
+        // Ming + NPU（骁龙 QNN / 天玑 LiteRT，按芯片）：短中文跑一次，确认 flow 真在 NPU 上
+        if (MingAssetStore.ready(ctx) && MingNpu.unavailableAny(ctx) == null) {
             onLine(tr("自测：Ming NPU…"))
             val c = JSONObject()
             runCatching {
@@ -81,10 +81,14 @@ object TtsSelfTest {
                 val t0 = System.currentTimeMillis()
                 val r = TtsHub.synthesize(ctx, ZH_SHORT, base.copy(backend = TtsHub.MING, mingNpu = true, seedLocked = true, seed = SEED))
                 val sec = r.audio.size.toDouble() / r.sampleRate
+                val onNpu = r.log.contains("骁龙 NPU") || r.log.contains("天玑 NPU")
+                val fbFrames = r.stageMs["npu_fallback_frames"] ?: 0L
                 c.put("wall_ms", System.currentTimeMillis() - t0).put("rtf", r.synthMs / 1000.0 / sec).put("stage_ms", JSONObject(r.stageMs as Map<*, *>))
-                    .put("log", r.log).put("on_npu", r.log.contains("骁龙 NPU"))
+                    .put("log", r.log).put("on_npu", onNpu).put("npu_fallback_frames", fbFrames)
+                    .put("npu_kind", when { r.log.contains("天玑 NPU") -> "ming_mtk_npu"; onNpu -> "ming_npu"; else -> "cpu_fallback" })
                 File(outDir, "ming_npu_zh_short.wav").writeBytes(WavBytes.encode16(peakNorm(r.audio), r.sampleRate))
-                sum.append("Ming NPU zh_short：RTF %.2f%s\n".format(r.synthMs / 1000.0 / sec, if (r.log.contains("骁龙 NPU")) "" else tr("（NPU 未生效）")))
+                sum.append("Ming NPU zh_short：RTF %.2f%s\n".format(r.synthMs / 1000.0 / sec,
+                    if (!onNpu) tr("（NPU 未生效）") else if (fbFrames > 0) tr("（单帧回退 CPU {0} 帧）", fbFrames) else ""))
                 TtsHub.release()
             }.onFailure { c.put("error", it.message); sum.append(tr("Ming NPU：失败 {0}\n", it.message)) }
             root.put("ming_npu", c)

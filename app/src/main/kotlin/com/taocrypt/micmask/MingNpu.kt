@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
+import micmask.core.FlowRunner
 import micmask.core.OnnxDequant
 import java.io.File
 import java.nio.FloatBuffer
@@ -16,13 +17,14 @@ import java.nio.FloatBuffer
  * 改写成 MatMul + fp16 权重（约 195 MB，沙箱 1.1 s），再由 QNN EP 生成上下文缓存；之后直接从缓存加载。
  * 首次用固定种子的 3 组输入与 CPU 4 位图比 SNR（沙箱 fp32 还原图对 4 位图约 18.6–27 dB，4 位图本身按 int8 激活算），
  * 低于 [MIN_SNR_DB] 判不可用并记结论；结论与缓存在 <ming 目录>/npu/。
- * 用的 QNN 库是 AI 变声页下载的 NPU 组件；天玑暂不支持（需手写 tflite，见路线）。
+ * 用的 QNN 库是 AI 变声页下载的 NPU 组件。天玑走 [MingMtkNpu]（LiteRT 手写 tflite）；两条路径都包成
+ * [FlowRunner]（[Opened.runner] / MingMtkNpu.Opened），由 MingBackend 按芯片分发、统一注入 MingEngine。
  */
 object MingNpu {
     const val MIN_SNR_DB = 12.0
     private const val RULE = 1
 
-    class Opened(val session: OrtSession, val desc: String)
+    class Opened(val session: OrtSession, val desc: String, val runner: FlowRunner)
 
     fun supported(): Boolean = QnnPack.deviceArch() != null
 
@@ -31,6 +33,23 @@ object MingNpu {
         !supported() -> tr("本机不是支持的骁龙芯片")
         SvcNpu.qnnDir(ctx) == null -> tr("还没有下载 NPU 组件（在 AI 变声页「高级」里下载）")
         else -> null
+    }
+
+    /** 任一芯片的 Ming NPU 是否可用（骁龙 QNN 或天玑 LiteRT），给 TTS 页开关与自测用 */
+    fun supportedAny(): Boolean = supported() || MingMtkNpu.supported()
+
+    /** 任一芯片路径的不就绪原因（按本机芯片优先） */
+    fun unavailableAny(ctx: Context): String? = when {
+        supported() -> unavailable(ctx)
+        MingMtkNpu.supported() -> MingMtkNpu.unavailable(ctx)
+        CpuPin.mediaTek -> MingMtkNpu.unavailable(ctx)
+        else -> unavailable(ctx)
+    }
+
+    /** 把 ORT 会话包成 FlowRunner（与 CPU 图同输入输出） */
+    class OrtRunner(private val env: OrtEnvironment, private val session: OrtSession) : FlowRunner {
+        override fun run(noise: FloatArray, cond: FloatArray, hist: FloatArray, cfg: Float): FloatArray =
+            run(env, session, Triple(noise, cond, hist), cfg)
     }
 
     private fun opts(dir: File, gen: File?): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
@@ -50,12 +69,12 @@ object MingNpu {
         }
     }
 
-    private fun run(env: OrtEnvironment, s: OrtSession, x: Triple<FloatArray, FloatArray, FloatArray>): FloatArray {
+    private fun run(env: OrtEnvironment, s: OrtSession, x: Triple<FloatArray, FloatArray, FloatArray>, cfg: Float = 2f): FloatArray {
         val ins = mapOf(
             "noise" to OnnxTensor.createTensor(env, FloatBuffer.wrap(x.first), longArrayOf(1, 1, 64)),
             "cond" to OnnxTensor.createTensor(env, FloatBuffer.wrap(x.second), longArrayOf(1, 1, 896)),
             "latent_history" to OnnxTensor.createTensor(env, FloatBuffer.wrap(x.third), longArrayOf(1, 1, 64)),
-            "cfg_scale" to OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(2f)), longArrayOf()),
+            "cfg_scale" to OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(cfg)), longArrayOf()),
         )
         try { s.run(ins).use { r -> val b = (r.get(0) as OnnxTensor).floatBuffer; return FloatArray(b.remaining()).also { b.get(it) } } }
         finally { ins.values.forEach { it.close() } }
@@ -121,6 +140,6 @@ object MingNpu {
                 .put("runMs", runMs).put("cpuMs", cpuMs).toString()) }
             if (!ok) { runCatching { s.close() }; ctxF.delete(); return null }
         }
-        return Opened(s, desc)
+        return Opened(s, desc, OrtRunner(env, s))
     }
 }

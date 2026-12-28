@@ -23,12 +23,13 @@
 3. 点「开始基准」。依次跑：
    - GPT-SoVITS：zh-short、zh-long（GSV 只支持中文）
    - Ming：先用内置参考音频（上游 lingguang.wav，约 3.3 秒）在端侧建音色，单独记编码耗时和峰值；再用这个音色跑 zh-short、zh-long、en-short
-   - Ming + 骁龙 NPU：只在骁龙机上跑，天玑会自动记为跳过
+   - Ming + 骁龙 NPU：只在骁龙机上跑（需先在 AI 变声页下载 NPU 组件），天玑会自动记为跳过
+   - Ming + 天玑 NPU：只在天玑（Android 12 及以上）上跑，骁龙会自动记为跳过。第一次跑时要在手机上写出并编译 NPU 模型（约几分钟、另占约 400 MB），这段时间记在该行的加载耗时里；之后从编译缓存加载。如果校验没通过、实际回退了 CPU、或测的这几遍里有单帧回退过 CPU，该行会记「NPU 未生效」错误、不记性能数字（避免把 CPU 或混合数字误记成纯 NPU）
 4. 全程大约 20–40 分钟，屏幕会保持常亮，请不要切后台或锁屏。卡片上会显示当前进度，跑完显示摘要。
 
 ## 4. 发回什么
 点「打包分享结果」，会生成一个 zip（`micmask-tts-bench-<机型>-<时间>.zip`），用系统分享发出来（贴到 issue 或网盘都行）。里面有：
-- `bench.json`：机型 / SoC / SDK / ORT 版本、线程数；每个后端的冷加载耗时、峰值 VmHWM；每条语料的中位数（总合成时间、RTF、首个可播块、音频时长、帧数、ms/帧、各阶段耗时）以及 4 次（含 warmup）的原始数据；每次测量前后的 thermal status / thermal headroom / 电量 / 电池温度；Ming 建音色的耗时、峰值和与 Python 结果的说话人向量相似度
+- `bench.json`：机型 / SoC / SDK / ORT 与 LiteRT 版本、线程数；每个后端的冷加载耗时、峰值 VmHWM；每条语料的中位数（总合成时间、RTF、首个可播块、音频时长、帧数、ms/帧、各阶段耗时）以及 4 次（含 warmup）的原始数据；每次测量前后的 thermal status / thermal headroom / 电量 / 电池温度；Ming 建音色的耗时、峰值和与 Python 结果的说话人向量相似度
 - 每条语料一条 WAV（3 次里耗时居中那次）
 - `logs.zip`：App 日志和 logcat
 

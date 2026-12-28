@@ -252,6 +252,17 @@
 - 「live 天玑 NPU 音高：本次 X 帧与图（T 帧）不同，这段用 CPU」：窗口长度变了（换档），当次走 CPU。
 - 「live NPU 音高推理出错（第 1 次 / 连续第 n 次），这块用 CPU」「live NPU 音高连续 3 次推理出错，改用 CPU（本次运行）」（alpha.8 起，规则同 HuBERT；旧版写「live 天玑 NPU 音高推理出错，改用 CPU」）；「天玑 NPU 音高：建模型失败 / 试跑失败 / 写图失败 / 尾段（GRU）建会话失败」：写 .json 结论不再试（删除 rmvpe_q8.mtkrmv*.json 可重试）。
 
+## Ming 天玑 NPU flow_head（测试中，未经天玑真机验证）
+
+TTS 页 Ming 引擎打开「用 NPU 加速 flow」且本机是天玑（Android 12+）时，flow_head 走 LiteRT + NeuroPilot（fp16）；骁龙走 QNN（日志「Ming flow_head 骁龙 NPU…」）。产物在 Ming 模型目录的 npu/mtkflow-<写图版本>/ 下：flow_head.<LiteRT图版本>.tflite / .cache/ / .json（写图版本变了换目录，旧图、旧编译缓存、旧结论、旧崩溃记录都不复用）。
+
+- 「Ming 天玑 NPU：已写出 flow_head.<图版本>.tflite（N MB，M 个算子，Tms）」：首次在手机上按结构写图（约 390 MB、6008 个算子；51 份共享 4 位权重只还原一次）。写图失败会记结论（kind=write，带 App 版本，升级后自动再试一次；删同名 .json 可立即重试）。
+- 「Ming 天玑 NPU：Ming flow_head 天玑 NPU（LiteRT 2.4.2 fp16）· SoC · 首次编译 Xms / 从缓存加载 Xms · 缓存 N MB · 单次 Yms（CPU Zms）· 写图 Wms」：Y 是 flow_head 一次调用（64/896/64 → 64）的稳态耗时中位数。引擎加载行带这段文字 = flow 真在天玑 NPU 上；带「NPU 不可用，flow 用 CPU」= 回退了 CPU（原因看前面的「Ming 天玑 NPU：…」行）。
+- 「Ming 天玑 NPU 校验：与 CPU 4 位图 SNR a/b/c dB（阈值 12.0）→ 通过 / 不通过」：3 组固定种子样本（同骁龙口径）。不通过写 .json 结论（kind=snr），之后不再试（升级 App 也不自动重试）；删 .json 可重试。
+- 「Ming 天玑 NPU：建模型失败 / 试跑失败 / 写图失败 / 建缓冲失败 / 校验出错（SoC）」：写 .json 结论（kind=build / trial / write / buffer / check，带 App versionCode）；「之前判定不可用（…，App 版本 X），现在是 Y，删掉结论再试一次」= 升级后自动重试一次，再失败就记下本版本。编译 / 试跑时进程崩溃走同天玑 NPU 声码器的崩溃保护（.running 标记，连续 2 次判定本机不可用；崩溃结论不自动重试）。
+- 「Ming flow（天玑 NPU）单帧失败，第 N 帧回退 CPU，本帧改用 CPU：…」：第 1 次和之后每 20 次回退各写一行。单帧调用失败（LiteRT invoke 报错、输出非有限值）时该帧改用 CPU 同一张 flow 图，不整段失败。合成日志的 stage 里记 npu_fallback_frames（帧数，不是毫秒）。
+- TTS 基准里 backend=ming_mtk_npu 且每条语料记 error「NPU 未生效（加载日志无「天玑 NPU」），已回退 CPU」= 打开了开关但实际用 CPU 跑的；记 error「NPU 未生效（N 帧回退 CPU，不作纯 NPU 口径）」= 加载时在 NPU 上、但测的这几遍里有单帧回退过 CPU。两种都数字作废、请连同日志反馈。
+
 ## NPU 特征模型准备中断 / 骁龙 NPU 音高（2.1.4-alpha.7 第五版起，测试中）
 
 - 「准备 NPU 特征模型（首次约 10–40 秒）…」：引擎加载时的状态（开关打开就会出现；有缓存时一闪而过）。
