@@ -89,4 +89,34 @@ class TtsTextTest {
         assertTrue(!TtsText.mostlyChinese("The year 2026 is here"))
         assertTrue(TtsText.mostlyChinese("你好 world"))
     }
+
+    @Test fun leadSplitShortFirstChunk() {
+        // zh-short：第一段 21 字，在第一个逗号处切出 10 字短块
+        val segs = TtsText.split("傍晚的风从山口吹过来，远处的云慢慢染成了金色。")
+        val out = TtsText.leadSplit(segs)
+        assertEquals(listOf("傍晚的风从山口吹过来，", "远处的云慢慢染成了金色。"), out.map { it.text })
+        assertEquals(TtsText.LEAD_PAUSE_MS, out[0].pauseAfterMs)
+        assertEquals(0, out[1].pauseAfterMs)
+        // zh-long 开头：「清晨的校园里，」6 字正好够下限
+        val long = TtsText.leadSplit(TtsText.split("清晨的校园里，鸟鸣声从树梢间传来，学生们拎着书包从校门口走进来。第二句话也写得长一些好了。"))
+        assertEquals("清晨的校园里，", long[0].text)
+        assertEquals(3, long.size)
+        assertEquals(TtsText.PAUSE_MS, long[1].pauseAfterMs)
+    }
+
+    @Test fun leadSplitKeepsWhenNoGoodBoundary() {
+        // 本来就短
+        val short = TtsText.split("今天天气不错，出去走走。")
+        assertEquals(short, TtsText.leadSplit(short))
+        // 逗号太靠前（不足下限）、后面再没有逗号落在上限内
+        val early = TtsText.split("好吧，我们今天下午三点在学校门口的那家咖啡店见面吧。")
+        assertEquals(early, TtsText.leadSplit(early))
+        // 没有逗号
+        val none = TtsText.split("我们今天下午三点在学校门口的那家咖啡店见面吧。")
+        assertEquals(none, TtsText.leadSplit(none))
+        // 剩下的不足下限
+        val tail = TtsText.split("我们今天下午三点在学校门口，好吗。")
+        assertEquals(tail, TtsText.leadSplit(tail))
+        assertEquals(emptyList<TtsText.Segment>(), TtsText.leadSplit(emptyList()))
+    }
 }

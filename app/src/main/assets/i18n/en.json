@@ -3508,5 +3508,13 @@
   "依次测 GPT-SoVITS、Ming（先建音色）、Ming+骁龙 NPU：每条语料预热 1 次 + 测 3 次取中位数。先把两个模型和 Ming 建音色模型下好。全程约 20–40 分钟，屏幕保持常亮，别切后台。": "Tests GPT-SoVITS, Ming (after creating a voice) and Ming + Snapdragon NPU: 1 warmup + 3 measured runs per text, median reported. Download both models and the Ming voice-creation models first. Takes about 20–40 minutes; the screen stays on, keep the app in the foreground.",
   "线程数": "Threads",
   "开始基准": "Start benchmark",
-  "打包分享结果": "Share results (zip)"
+  "打包分享结果": "Share results (zip)",
+  "首块 {0} ms\n": "First chunk {0} ms\n",
+  "生成方式": "Generation",
+  "边生成边播": "Play while generating",
+  "第一段一出来就开始播，不用等整段合成完；手机慢时段与段之间可能多停一下": "Start playing as soon as the first segment is ready instead of waiting for the whole text; on slower phones there may be extra pauses between segments",
+  "首句先出短段": "Short first chunk",
+  "把第一句在逗号处切出一小段先合成，更快听到声音": "Split a short piece off the first sentence at a comma and synthesize it first, so you hear audio sooner",
+  "停止播放": "Stop playback",
+  "首块 %.1f 秒出声": "First audio after %.1f s"
 }

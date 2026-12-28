@@ -29,6 +29,8 @@ object TtsHub {
         val mingVoice: String = MingVoices.BUILTIN,
         /** Ming 的 flow_head 走骁龙 NPU（实验） */
         val mingNpu: Boolean = false,
+        /** GSV 首段切短先出（[TtsText.leadSplit]），首块更快 */
+        val leadChunk: Boolean = true,
     ) {
         companion object {
             fun fromPrefs(ctx: Context): Opts {
@@ -42,6 +44,7 @@ object TtsHub {
                     remote = TtsRemoteConfig.fromJson(p.getString("ttsRemote", null)),
                     mingVoice = p.getString("ttsMingVoice", MingVoices.BUILTIN) ?: MingVoices.BUILTIN,
                     mingNpu = p.getBoolean("ttsMingNpu", false),
+                    leadChunk = p.getBoolean("ttsLeadChunk", true),
                 )
             }
         }
@@ -123,8 +126,10 @@ object TtsHub {
         }
         // 含汉字就做数字规范化（只改数字、单位、日期，英文原样）：Ming 直接读阿拉伯数字会念错（沙盒实测「2026年12月27日」读成乱码）
         val norm = if (be.latinOk && text.none { it in '\u4e00'..'\u9fff' }) text else TtsText.normalize(text)
-        val segs = TtsText.split(norm, maxUnits = be.maxSegmentUnits)
+        val cutSegs = TtsText.split(norm, maxUnits = be.maxSegmentUnits)
             .filter { seg -> if (be.latinOk) seg.text.any { it.isLetterOrDigit() } else seg.text.any { it in '\u4e00'..'\u9fff' } }
+        // GSV 整段合成、不能段内流式：首段切出一个短块先合成先播（C2-19），首块时间约正比于首段长度
+        val segs = if (o.backend == GSV && o.leadChunk) TtsText.leadSplit(cutSegs) else cutSegs
         if (segs.isEmpty()) {
             error(if (be.latinOk) tr("文本里没有可读的内容")
                   else tr("文本里没有可读的汉字。端侧 G2P 只支持中文，英文和 emoji 会被丢掉 —— 请改成中文再合成。"))

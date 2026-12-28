@@ -54,6 +54,11 @@ data class TtsUi(
     val benchThreads: Int = 4,
     val benchRunning: Boolean = false,
     val bench: String = "",
+    /** C2-19：GSV 首段切短先出；TTS 页边生成边播；正在流式播放；上次结果的真实首块（毫秒） */
+    val leadChunk: Boolean = true,
+    val streamPlay: Boolean = true,
+    val streaming: Boolean = false,
+    val firstChunkMs: Long = 0L,
 )
 
 data class FileVcUi(
@@ -717,7 +722,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 httpOn = prefs.getBoolean("ttsHttpOn", false), httpPort = prefs.getInt("ttsHttpPort", TtsHttpServer.DEFAULT_PORT),
                 httpLan = prefs.getBoolean("ttsHttpLan", false), httpToken = prefs.getString("ttsHttpToken", "") ?: "",
                 mingVoice = prefs.getString("ttsMingVoice", MingVoices.BUILTIN) ?: MingVoices.BUILTIN,
-                mingNpu = prefs.getBoolean("ttsMingNpu", false)),
+                mingNpu = prefs.getBoolean("ttsMingNpu", false),
+                leadChunk = prefs.getBoolean("ttsLeadChunk", true), streamPlay = prefs.getBoolean("ttsStreamPlay", true)),
             qqAutoSend = prefs.getBoolean("qqAutoSend", false),
             // 默认外放：耳机通路已实测证伪（耳机麦收不到喇叭声）
             qqHeadsetMode = prefs.getBoolean("qqHeadsetMode", false),).let { __u -> __u.copy(fv = __u.fv.copy(fileSvcSel = prefs.getString(SvcModels.PREF_SEL, null),
@@ -6611,6 +6617,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         val emo = s.ttsEmotion
         val text = s.ttsText.trim()
+        stopTtsStream()
+        // 边生成边播时先停掉本页正在试听的（ClipPlayer 只能在主线程动）
+        if (s.ts.streamPlay) com.taocrypt.micmask.ui2.ClipPlayer.app.stopIf { it.startsWith(com.taocrypt.micmask.ui2.ClipKeys.TTS) }
         _state.value = s.copy(
             ttsBusy = true, ttsLog = "", error = null, ttsResultFile = null,
             ttsStage = tr("加载引擎…"), ttsProgress = 0f,
@@ -6659,16 +6668,63 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             backend = s.ts.backend, voice = s.ttsEmotion, seedLocked = s.ts.seedLocked, seed = s.ts.seed,
             temperature = s.ttsTemperature, topK = s.ttsTopK, topP = s.ttsTopP, repetition = s.ttsRepetition,
             remote = s.ts.remote, mingVoice = s.ts.mingVoice, mingNpu = s.ts.mingNpu,
+            leadChunk = s.ts.leadChunk,
         )
+    }
+
+    /** TTS 页边生成边播的播放器（C2-19）；一次合成一个 */
+    @Volatile private var ttsStream: TtsStreamPlayer? = null
+
+    /** 停掉边生成边播（新合成、离开页面、开始试听时） */
+    fun stopTtsStream() {
+        val p = ttsStream ?: return
+        ttsStream = null
+        p.stop()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(streaming = false))
+    }
+
+    fun setTtsStreamPlay(v: Boolean) {
+        prefs.edit().putBoolean("ttsStreamPlay", v).apply()
+        if (!v) stopTtsStream()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(streamPlay = v))
+    }
+
+    fun setTtsLeadChunk(v: Boolean) {
+        prefs.edit().putBoolean("ttsLeadChunk", v).apply()
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(leadChunk = v))
     }
 
     /** 真正的合成流程（后台线程），编排在 [TtsHub] */
     private fun runSynthesis(text: String, emo: String): Pair<File, SynthInfo> {
         val t0 = System.currentTimeMillis()
         val sb = StringBuilder()
-        val r = TtsHub.synthesize(ctx, text, ttsOpts().copy(voice = emo), progress = { stage, p, steps ->
-            _state.value = _state.value.copy(ttsStage = stage, ttsProgress = p, ttsArSteps = steps)
-        })
+        // 边生成边播：第一块到了就开始播（攒 0.4 s 预缓冲），播完或被停掉时清状态
+        var player: TtsStreamPlayer? = null
+        if (_state.value.ts.streamPlay) {
+            lateinit var me: TtsStreamPlayer
+            me = TtsStreamPlayer {
+                if (ttsStream === me) { ttsStream = null; _state.value = _state.value.copy(ts = _state.value.ts.copy(streaming = false)) }
+            }
+            player = me; ttsStream = me
+        }
+        val sink = player?.let { p ->
+            TtsHub.AudioSink { pcm, sr ->
+                if (ttsStream !== p) return@AudioSink
+                if (!_state.value.ts.streaming) _state.value = _state.value.copy(ts = _state.value.ts.copy(streaming = true))
+                p.push(pcm, sr)
+            }
+        }
+        val r = try {
+            TtsHub.synthesize(ctx, text, ttsOpts().copy(voice = emo), progress = { stage, p, steps ->
+                _state.value = _state.value.copy(ttsStage = stage, ttsProgress = p, ttsArSteps = steps)
+            }, onAudio = sink)
+        } catch (t: Throwable) {
+            player?.let { if (ttsStream === it) stopTtsStream() else it.stop() }
+            throw t
+        }
+        player?.finish()
+        if (r.firstAudioMs > 0) sb.append(tr("首块 {0} ms\n", r.firstAudioMs))
+        _state.value = _state.value.copy(ts = _state.value.ts.copy(firstChunkMs = r.firstAudioMs))
         sb.append(r.log)
         val audio = r.audio; val sr = r.sampleRate; val steps = r.steps
         val msPerStep = if (steps == 0) 0.0 else (r.stageMs["AR"] ?: 0L).toDouble() / steps

@@ -138,7 +138,7 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
     val ctx = LocalContext.current
     val clip = ClipPlayer.app
     // 阶段 B13：全 App 一个播放器；离开本页只停本页的（转场时别的页已开始播的不停）
-    DisposableEffect(Unit) { onDispose { clip.stopIf { it.startsWith(ClipKeys.TTS) } } }
+    DisposableEffect(Unit) { onDispose { clip.stopIf { it.startsWith(ClipKeys.TTS) }; vm.stopTtsStream() } }
     // 页面上已经没有的条目（结果换了、常用语音删了）还在播就停
     val ttsKeys = listOfNotNull(st.ttsResultFile?.let { ClipKeys.ttsResult(it) }) + st.library.map { ClipKeys.ttsLib(it.file) }
     LaunchedEffect(ttsKeys) { clip.keepOnly(ClipKeys.TTS, ttsKeys) }
@@ -291,6 +291,15 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
             .clickable { vm.resetTtsParams() }.padding(vertical = 6.dp, horizontal = 4.dp),
             fontSize = 14.sp, color = MiuixTheme.colorScheme.primary)
 
+        // ---- 生成方式（C2-19/20） ----
+        SmallTitle(tr("生成方式"))
+        Card(Modifier.fillMaxWidth().padding(Pad2)) {
+            SwitchPreference(checked = st.ts.streamPlay, onCheckedChange = { vm.setTtsStreamPlay(it) }, title = tr("边生成边播"),
+                summary = tr("第一段一出来就开始播，不用等整段合成完；手机慢时段与段之间可能多停一下"))
+            if (st.ts.backend == com.taocrypt.micmask.TtsHub.GSV) SwitchPreference(checked = st.ts.leadChunk, onCheckedChange = { vm.setTtsLeadChunk(it) },
+                title = tr("首句先出短段"), summary = tr("把第一句在逗号处切出一小段先合成，更快听到声音"))
+        }
+
         // ---- 合成 ----
         Spacer(Modifier.height(16.dp))
         Card(Modifier.fillMaxWidth().padding(Pad2)) {
@@ -304,6 +313,10 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
                     LinearProgressIndicator(progress = st.ttsProgress)
                     Text("${st.ttsStage}  ${(st.ttsProgress * 100).roundToInt()}%", fontSize = 12.sp, color = Dim)
                 } else Text(tr("全在手机上算，一句要几十秒。"), Modifier.padding(top = 6.dp), fontSize = 12.sp, color = Dim)
+                if (st.ts.streaming) {
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(tr("停止播放"), onClick = { vm.stopTtsStream() }, modifier = Modifier.fillMaxWidth())
+                }
             }
         }
 
@@ -314,10 +327,11 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
                 Column(Modifier.padding(16.dp)) {
                     Text(tr("%s · %.2f 秒 · 用时 %.1f 秒").format(RefFeatureStore.LABELS[st.ttsEmotion]?.let { tr(it) } ?: st.ttsEmotion,
                         st.ttsResultSeconds, st.ttsElapsedMs / 1000.0), fontWeight = FontWeight.Medium)
+                    if (st.ts.firstChunkMs > 0) Text(tr("首块 %.1f 秒出声").format(st.ts.firstChunkMs / 1000.0), fontSize = 12.sp, color = Dim)
                     Text(tr("已加入常用语音"), fontSize = 12.sp, color = Dim)
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(if (clip.isPlaying(ClipKeys.ttsResult(f))) tr("停止") else tr("试听"), onClick = { clip.toggle(ctx, ClipKeys.ttsResult(f), f) }, modifier = Modifier.weight(1f))
+                        TextButton(if (clip.isPlaying(ClipKeys.ttsResult(f))) tr("停止") else tr("试听"), onClick = { vm.stopTtsStream(); clip.toggle(ctx, ClipKeys.ttsResult(f), f) }, modifier = Modifier.weight(1f))
                         TextButton(tr("送麦"), onClick = { clip.stop(); vm.sendFileToMic(f, st.ttsText) }, modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.textButtonColorsPrimary())
                     }

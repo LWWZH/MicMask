@@ -84,7 +84,7 @@ object TtsBench {
             .put("app", "${ctx.packageName} $ver").put("git", BuildConfig.GIT_HEAD).put("build", BuildConfig.BUILD_STAMP).put("build_type", BuildConfig.BUILD_TYPE)
             .put("threads", threads).put("ep", "CPU").put("opt", "ALL_OPT").put("seed", SEED)
             .put("protocol", "1 warmup + $RUNS measured, median")
-            .put("streaming", "first_chunk_ms = first streamed PCM chunk (Ming streams, first 6 frames then doubling); rtf includes streaming overhead")
+            .put("streaming", "first_chunk_ms = first streamed PCM chunk (Ming streams, first 6 frames then doubling; GSV synthesizes whole segments, the first segment is split at its first comma into a 6-14 unit lead chunk, so first_chunk_ms = lead chunk done); rtf includes streaming overhead")
     }
 
     // ------------------------------------------------------------------ 统计
@@ -162,7 +162,7 @@ object TtsBench {
         L.i("===== TTS 基准开始 $ts 线程 $threads =====")
         val sum = StringBuilder()
         val backends = JSONArray()
-        val common = base.copy(seedLocked = true, seed = SEED, mingNpu = false)
+        val common = base.copy(seedLocked = true, seed = SEED, mingNpu = false, leadChunk = true)
 
         // 1. GSV（只测中文）
         backends.put(runBackend(ctx, "gsv", common.copy(backend = TtsHub.GSV), listOf(ZH_SHORT, ZH_LONG), threads, outDir, onLine))

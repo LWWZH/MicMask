@@ -246,6 +246,41 @@ object TtsText {
         }
     }
 
+    // ------------------------------------------------------------------ 首段切短（阶段 C2-19）
+
+    /** 首段短块的可读字符下限 / 上限：GSV 前 45 步禁 EOS（约 1.8 s），太短会拖音；太长首块又慢 */
+    const val LEAD_MIN = 6
+    const val LEAD_MAX = 14
+    /** 短块与本句其余部分之间的停顿（逗号处，比句间停顿短） */
+    const val LEAD_PAUSE_MS = 120
+
+    /**
+     * 首段切短先出：第一段超过 [max] 字时，在第一个逗号类停顿处（，、：；以及空格）把它切成「短块 + 其余」，
+     * 短块取第一个落在 [min]..[max] 的切点，其余部分也要至少 [min] 字，否则不切（宁可首块慢，也不读出半个词）。
+     * 只改第一段，后面各段不动；GSV 整段合成，首块时间约正比于首段长度。
+     */
+    fun leadSplit(segs: List<Segment>, min: Int = LEAD_MIN, max: Int = LEAD_MAX, pauseMs: Int = LEAD_PAUSE_MS): List<Segment> {
+        val first = segs.firstOrNull() ?: return segs
+        val t = first.text
+        val total = units(t)
+        if (total <= max) return segs
+        var n = 0
+        for ((k, tok) in tokens(t).withIndex()) {
+            n += tok.second
+            if (n > max) break
+            val c = tok.first.singleOrNull() ?: continue
+            if ((c in LEAD_SEP) && n >= min && total - n >= min) {
+                val cut = tokens(t).take(k + 1).sumOf { it.first.length }
+                val head = t.substring(0, cut).trim(); val rest = t.substring(cut).trim()
+                if (head.isEmpty() || rest.isEmpty()) return segs
+                return listOf(Segment(head, pauseMs), Segment(rest, first.pauseAfterMs)) + segs.drop(1)
+            }
+        }
+        return segs
+    }
+
+    private const val LEAD_SEP = "，,、：:；; "
+
     /** 在 seps 之后切，贪心凑到不超过 max */
     private fun cutAt(s: String, seps: String, max: Int): List<String> {
         val parts = ArrayList<String>()
