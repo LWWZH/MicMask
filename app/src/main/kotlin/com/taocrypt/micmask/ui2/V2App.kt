@@ -1951,7 +1951,7 @@ private fun LazyListScope.aiPage(vm: MainViewModel, st: UiState, open: (String) 
         Card(Modifier.fillMaxWidth().padding(PagePad)) {
             ArrowPreference(title = tr("提取音色"), summary = tr("录音或导入音频提取声纹，实时和文件变声可用，基于 MeanVC2"), onClick = { open("mv2extract") })
             ArrowPreference(title = tr("文件变声"), summary = tr("录音或导入音频整段变声，可选 RVC、声纹音色或 SVC 模型"), onClick = { open("file") })
-            ArrowPreference(title = tr("文字转语音"), summary = tr("输入中文合成语音，可调语气语速、送麦，基于 GPT-SoVITS"), onClick = { open("tts") })
+            ArrowPreference(title = tr("文字转语音"), summary = tr("输入中文合成语音，可调语气语速，基于 GPT-SoVITS"), onClick = { open("tts") })
         }
     }
 }

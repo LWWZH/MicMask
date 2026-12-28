@@ -665,7 +665,7 @@
   "转换失败：{0}": "Conversion failed: {0}",
   "转换完成（%.2f 秒音频用了 %.1f 秒，RTF=%.2f）": "Conversion done (%.2f s of audio took %.1f s, RTF=%.2f)",
   "输入": "Input",
-  "输入中文合成语音，可调语气语速、送麦，基于 GPT-SoVITS": "Turn Chinese text into speech, adjust tone and speed, send it to the mic. Based on GPT-SoVITS",
+  "输入中文合成语音，可调语气语速，基于 GPT-SoVITS": "Turn Chinese text into speech with adjustable tone and speed. Based on GPT-SoVITS",
   "输出 ": "Output ",
   "返回": "Back",
   "返回了网页": "Got a web page",
