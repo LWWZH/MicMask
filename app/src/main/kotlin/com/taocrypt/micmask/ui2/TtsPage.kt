@@ -336,6 +336,9 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
                     Text(tr("%s · %.2f 秒 · 用时 %.1f 秒").format(RefFeatureStore.LABELS[st.ttsEmotion]?.let { tr(it) } ?: st.ttsEmotion,
                         st.ttsResultSeconds, st.ttsElapsedMs / 1000.0), fontWeight = FontWeight.Medium)
                     if (st.ts.firstChunkMs > 0) Text(tr("首块 %.1f 秒出声").format(st.ts.firstChunkMs / 1000.0), fontSize = 12.sp, color = Dim)
+                    // C2-22：波形进度条，已播部分高亮，点击 / 拖动跳转（没在播就从那里开始播）
+                    WaveSeekBar(clip, ClipKeys.ttsResult(f), android.net.Uri.fromFile(f), (st.ttsResultSeconds * 1000).roundToInt(),
+                        rememberWavPeaks(f), Modifier.fillMaxWidth().padding(top = 10.dp), onBeforePlay = { vm.stopTtsStream() })
                     Text(tr("已加入常用语音"), fontSize = 12.sp, color = Dim)
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -461,6 +464,8 @@ private fun TtsHistoryCard(st: UiState, vm: MainViewModel) {
                 }
                 FoldContent(expanded) {
                     Column(Modifier.padding(end = 12.dp, top = 4.dp)) {
+                        if (expanded) WaveSeekBar(clip, key, android.net.Uri.fromFile(f), (e.seconds * 1000).roundToInt(), rememberWavPeaks(f),
+                            Modifier.fillMaxWidth().padding(bottom = 6.dp), onBeforePlay = { vm.stopTtsStream() })
                         Text(tr("温度 %.2f · Top-K %d · Top-P %.2f · 重复惩罚 %.2f").format(e.temperature, e.topK, e.topP, e.repetition) + "\n" +
                             tr("切句 {0} · 段间停顿 {1} 秒", cutLabels().firstOrNull { it.first == e.cut }?.second ?: e.cut, "%.2f".format(e.pauseMs / 1000f)) +
                             (if (e.firstChunkMs > 0) tr(" · 首块 %.1f 秒").format(e.firstChunkMs / 1000.0) else "") +

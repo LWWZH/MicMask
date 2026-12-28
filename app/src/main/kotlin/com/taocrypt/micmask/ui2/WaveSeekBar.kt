@@ -39,7 +39,8 @@ import kotlin.math.roundToInt
  * 峰值包络（[peaks]）由调用方在后台线程算好：输入用解码时顺带算的，结果文件用 [rememberWavPeaks]（流式读 wav、按 [WAVE_BINS] 列取峰值，按文件缓存）。
  */
 @Composable
-internal fun WaveSeekBar(clip: ClipPlayer, key: String, src: Uri, totalMs: Int, peaks: FloatArray?, modifier: Modifier = Modifier) {
+internal fun WaveSeekBar(clip: ClipPlayer, key: String, src: Uri, totalMs: Int, peaks: FloatArray?, modifier: Modifier = Modifier,
+                         onBeforePlay: () -> Unit = {}) {
     val ctx = LocalContext.current
     val playing = clip.isPlaying(key)
     var drag by remember(key, src) { mutableStateOf<Float?>(null) }   // 拖动中的位置（0..1）
@@ -58,7 +59,7 @@ internal fun WaveSeekBar(clip: ClipPlayer, key: String, src: Uri, totalMs: Int, 
     fun seek(f: Float) {
         val t = (f.coerceIn(0f, 1f) * durNow).roundToInt()
         pos = t; drag = null
-        if (clip.isPlaying(key)) clip.seekTo(t) else clip.play(ctx, key, src, t)
+        if (clip.isPlaying(key)) clip.seekTo(t) else { onBeforePlay(); clip.play(ctx, key, src, t) }
     }
     val on = MiuixTheme.colorScheme.primary
     val off = on.copy(alpha = 0.3f)
