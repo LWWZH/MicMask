@@ -62,6 +62,8 @@ data class TtsUi(
     /** C2-20：切句方式 id（[TtsText.Cut]）与段间停顿（毫秒） */
     val cut: String = TtsText.Cut.DEFAULT.id,
     val pauseMs: Int = TtsText.PAUSE_MS,
+    /** C2-21：生成历史（新的在前） */
+    val history: List<TtsHistory.Entry> = emptyList(),
 )
 
 data class FileVcUi(
@@ -6676,6 +6678,91 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    // ------------------------------------------------ 生成历史（C2-21）
+
+    fun refreshTtsHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val h = TtsHistory.list(ctx)
+            _state.value = _state.value.copy(ts = _state.value.ts.copy(history = h))
+        }
+    }
+
+    /** 一键复用：后端、语气 / 音色、种子（锁定）、采样参数、切句方式、停顿、首段切短都换成这条的 */
+    fun reuseTtsHistory(e: TtsHistory.Entry) {
+        val s = _state.value
+        if (s.ttsBusy) return
+        if (e.backend in listOf(TtsHub.GSV, TtsHub.MING, TtsHub.REMOTE) && e.backend != s.ts.backend) setTtsBackend(e.backend)
+        var note = ""
+        when (e.backend) {
+            TtsHub.GSV -> if (e.voice in _state.value.ttsRefsReady) setTtsEmotion(e.voice) else note = tr("（语气 {0} 不可用，保持当前）", e.voice)
+            TtsHub.MING -> if (e.voice in _state.value.ts.mingVoices) setMingVoice(e.voice) else note = tr("（音色 {0} 已不在，保持当前）", e.voice)
+        }
+        val cut = TtsText.Cut.of(e.cut).id
+        val ed = prefs.edit().putFloat("ttsTemperature", e.temperature).putInt("ttsTopK", e.topK).putFloat("ttsTopP", e.topP)
+            .putFloat("ttsRepetition", e.repetition).putString("ttsCut", cut).putInt("ttsPauseMs", e.pauseMs).putBoolean("ttsLeadChunk", e.leadChunk)
+        if (e.seed >= 0) ed.putBoolean("ttsSeedLocked", true).putLong("ttsSeed", e.seed)
+        ed.apply()
+        val st = _state.value
+        _state.value = st.copy(
+            ttsTemperature = e.temperature, ttsTopK = e.topK, ttsTopP = e.topP, ttsRepetition = e.repetition,
+            ts = st.ts.copy(cut = cut, pauseMs = e.pauseMs, leadChunk = e.leadChunk,
+                seedLocked = if (e.seed >= 0) true else st.ts.seedLocked, seed = if (e.seed >= 0) e.seed else st.ts.seed),
+            toast = tr("已复用种子 {0} 和参数", e.seed) + note,
+        )
+    }
+
+    fun copyTtsHistoryText(e: TtsHistory.Entry) {
+        runCatching {
+            val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("tts", e.text))
+        }
+        _state.value = _state.value.copy(toast = tr("已复制文案"))
+    }
+
+    fun useTtsHistoryText(e: TtsHistory.Entry) { _state.value = _state.value.copy(ttsText = e.text) }
+
+    /** 分享 WAV：拷到 cache/ttsshare/（FileProvider 只开放这个目录），文件名带文本开头 */
+    fun shareTtsHistory(e: TtsHistory.Entry) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val src = TtsHistory.file(ctx, e)
+                val dir = java.io.File(ctx.cacheDir, "ttsshare").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
+                val dst = java.io.File(dir, ttsExportName(e)); src.copyTo(dst, overwrite = true)
+                withContext(Dispatchers.Main) { shareFiles(listOf(dst), "audio/wav") }
+            }.onFailure { L.e("分享 TTS 历史失败", it); _state.value = _state.value.copy(error = tr("分享失败：{0}", it.message)) }
+        }
+    }
+
+    /** 导出 WAV 到用户选的位置（SAF） */
+    fun exportTtsHistory(e: TtsHistory.Entry, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                ctx.contentResolver.openOutputStream(uri)!!.use { out -> TtsHistory.file(ctx, e).inputStream().use { it.copyTo(out) } }
+                _state.value = _state.value.copy(toast = tr("已导出"))
+            }.onFailure { L.e("导出 TTS 历史失败", it); _state.value = _state.value.copy(error = tr("导出失败：{0}", it.message)) }
+        }
+    }
+
+    /** 导出 / 分享用的文件名：tts_<文本开头>_<时间>.wav（只留文字和数字） */
+    fun ttsExportName(e: TtsHistory.Entry): String {
+        val head = e.text.filter { it.isLetterOrDigit() }.take(12).ifEmpty { "tts" }
+        return "tts_${head}_" + SimpleDateFormat("MMdd_HHmmss", Locale.US).format(Date(e.time)) + ".wav"
+    }
+
+    fun deleteTtsHistory(e: TtsHistory.Entry) {
+        viewModelScope.launch(Dispatchers.IO) {
+            TtsHistory.remove(ctx, e.id)
+            _state.value = _state.value.copy(ts = _state.value.ts.copy(history = TtsHistory.list(ctx)))
+        }
+    }
+
+    fun clearTtsHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            TtsHistory.clear(ctx)
+            _state.value = _state.value.copy(ts = _state.value.ts.copy(history = emptyList()))
+        }
+    }
+
     fun setTtsCut(id: String) {
         val c = TtsText.Cut.of(id)
         prefs.edit().putString("ttsCut", c.id).apply()
@@ -6773,6 +6860,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         val totalMs = System.currentTimeMillis() - t0
         sb.append(tr("墙钟 %d ms").format(totalMs))
+
+        // C2-21：收进生成历史（失败不影响合成结果）
+        runCatching {
+            val o = ttsOpts().copy(voice = emo)
+            val voice = when (r.backend.substringBefore(':')) { TtsHub.GSV -> emo; TtsHub.MING -> o.mingVoice; else -> "-" }
+            TtsHistory.add(ctx, f, TtsHistory.Entry(
+                id = f.nameWithoutExtension + "_" + (System.nanoTime() % 100000), time = System.currentTimeMillis(), text = text,
+                backend = r.backend.substringBefore(':'), voice = voice, seed = r.baseSeed,
+                temperature = o.temperature, topK = o.topK, topP = o.topP, repetition = o.repetition,
+                cut = o.cut.id, pauseMs = o.pauseMs, leadChunk = o.leadChunk,
+                seconds = audio.size.toFloat() / sr, elapsedMs = totalMs, firstChunkMs = r.firstAudioMs, fileName = f.name,
+            ))
+            _state.value = _state.value.copy(ts = _state.value.ts.copy(history = TtsHistory.list(ctx)))
+        }.onFailure { L.w("记录生成历史失败：${it.message}") }
 
         return f to SynthInfo(
             seconds = audio.size.toFloat() / sr,

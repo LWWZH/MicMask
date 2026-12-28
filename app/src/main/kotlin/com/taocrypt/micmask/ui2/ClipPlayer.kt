@@ -102,6 +102,7 @@ internal object ClipKeys {
     fun fileResult(f: File) = "${FILE}res|" + f.path
     fun ttsResult(f: File) = "${TTS}res|" + f.path
     fun ttsLib(f: File) = "${TTS}lib|" + f.name
+    fun ttsHist(f: File) = "${TTS}hist|" + f.name
 }
 
 /** 真机：MediaPlayer。全部在主线程调用（Compose 点击回调、播完回调都在主线程） */

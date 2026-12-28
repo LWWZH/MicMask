@@ -140,9 +140,10 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
     // 阶段 B13：全 App 一个播放器；离开本页只停本页的（转场时别的页已开始播的不停）
     DisposableEffect(Unit) { onDispose { clip.stopIf { it.startsWith(ClipKeys.TTS) }; vm.stopTtsStream() } }
     // 页面上已经没有的条目（结果换了、常用语音删了）还在播就停
-    val ttsKeys = listOfNotNull(st.ttsResultFile?.let { ClipKeys.ttsResult(it) }) + st.library.map { ClipKeys.ttsLib(it.file) }
+    val ttsKeys = listOfNotNull(st.ttsResultFile?.let { ClipKeys.ttsResult(it) }) + st.library.map { ClipKeys.ttsLib(it.file) } +
+        st.ts.history.map { ClipKeys.ttsHist(java.io.File(it.fileName)) }
     LaunchedEffect(ttsKeys) { clip.keepOnly(ClipKeys.TTS, ttsKeys) }
-    LaunchedEffect(Unit) { vm.refreshTtsModels(); vm.refreshLibrary(); if (st.repoTtsSize == 0L && st.repoUrl.isNotBlank()) vm.refreshRepo() }
+    LaunchedEffect(Unit) { vm.refreshTtsModels(); vm.refreshLibrary(); vm.refreshTtsHistory(); if (st.repoTtsSize == 0L && st.repoUrl.isNotBlank()) vm.refreshRepo() }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.importTtsFiles(it) }
     var delOpen by remember { mutableStateOf(false) }
 
@@ -371,6 +372,9 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
             }
         }
 
+        // ---- 生成历史（C2-21） ----
+        TtsHistoryCard(st, vm)
+
         // ---- Ming 离线模型（实验） ----
         SmallTitle(tr("Ming 离线模型（实验）"))
         Card(Modifier.fillMaxWidth().padding(Pad2)) {
@@ -420,6 +424,89 @@ internal fun TtsPage(vm: MainViewModel, st: UiState) {
             }
         }
     }
+}
+
+/** 生成历史（C2-21）：点一条展开参数和操作；试听 / 复用种子与参数 / 复制文案 / 填入 / 分享 / 导出 / 删除 */
+@Composable
+private fun TtsHistoryCard(st: UiState, vm: MainViewModel) {
+    val ctx = LocalContext.current
+    val clip = ClipPlayer.app
+    val hist = st.ts.history
+    var open by remember { mutableStateOf<String?>(null) }
+    var exporting by remember { mutableStateOf<com.taocrypt.micmask.TtsHistory.Entry?>(null) }
+    var clearOpen by remember { mutableStateOf(false) }
+    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
+        val e = exporting; exporting = null
+        if (uri != null && e != null) vm.exportTtsHistory(e, uri)
+    }
+    val fmt = remember { java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US) }
+    SmallTitle(tr("生成历史  {0}/{1}", hist.size, com.taocrypt.micmask.TtsHistory.MAX))
+    Card(Modifier.fillMaxWidth().padding(Pad2)) {
+        if (hist.isEmpty()) Text(tr("每次合成的文本、引擎、语气、种子和参数都会记在这里，可以一键复用。"),
+            Modifier.padding(16.dp), fontSize = 13.sp, color = Dim)
+        hist.forEach { e ->
+            val f = com.taocrypt.micmask.TtsHistory.file(ctx, e)
+            val key = ClipKeys.ttsHist(java.io.File(e.fileName))
+            val expanded = open == e.id
+            Column(Modifier.fillMaxWidth().clickable { open = if (expanded) null else e.id }.padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(e.text.replace('\n', ' '), fontSize = 14.sp, maxLines = if (expanded) 8 else 2)
+                        Text("%s · %s · %s · %s".format(fmt.format(java.util.Date(e.time)), backendLabel(e.backend), voiceLabel(e),
+                            tr("种子 {0}", e.seed)) + tr(" · %.1f 秒").format(e.seconds), fontSize = 11.sp, color = Dim)
+                    }
+                    IconButton(onClick = { vm.stopTtsStream(); clip.toggle(ctx, key, f) }) {
+                        Icon(if (clip.isPlaying(key)) MiuixIcons.Pause else MiuixIcons.Play, tr("试听"))
+                    }
+                }
+                FoldContent(expanded) {
+                    Column(Modifier.padding(end = 12.dp, top = 4.dp)) {
+                        Text(tr("温度 %.2f · Top-K %d · Top-P %.2f · 重复惩罚 %.2f").format(e.temperature, e.topK, e.topP, e.repetition) + "\n" +
+                            tr("切句 {0} · 段间停顿 {1} 秒", cutLabels().firstOrNull { it.first == e.cut }?.second ?: e.cut, "%.2f".format(e.pauseMs / 1000f)) +
+                            (if (e.firstChunkMs > 0) tr(" · 首块 %.1f 秒").format(e.firstChunkMs / 1000.0) else "") +
+                            tr(" · 用时 %.1f 秒").format(e.elapsedMs / 1000.0),
+                            fontSize = 12.sp, color = Dim)
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(tr("复用种子和参数"), onClick = { vm.reuseTtsHistory(e) }, enabled = !st.ttsBusy, modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.textButtonColorsPrimary())
+                            TextButton(tr("填入文本"), onClick = { vm.useTtsHistoryText(e) }, modifier = Modifier.weight(1f))
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(tr("复制文案"), onClick = { vm.copyTtsHistoryText(e) }, modifier = Modifier.weight(1f))
+                            TextButton(tr("分享"), onClick = { vm.shareTtsHistory(e) }, modifier = Modifier.weight(1f))
+                            TextButton(tr("导出"), onClick = { exporting = e; saver.launch(vm.ttsExportName(e)) }, modifier = Modifier.weight(1f))
+                            IconButton(onClick = { if (clip.isPlaying(key)) clip.stop(); vm.deleteTtsHistory(e) }) { Icon(MiuixIcons.Delete, tr("删除"), tint = Color(0xFFE5484D)) }
+                        }
+                    }
+                }
+            }
+        }
+        if (hist.isNotEmpty()) Text(tr("清空历史"), Modifier.padding(horizontal = 12.dp, vertical = 8.dp).clip(RoundedCornerShape(10.dp))
+            .clickable { clearOpen = true }.padding(vertical = 6.dp, horizontal = 4.dp), fontSize = 14.sp, color = MiuixTheme.colorScheme.primary)
+    }
+    if (clearOpen) {
+        top.yukonga.miuix.kmp.window.WindowDialog(show = true, title = tr("清空生成历史"), summary = tr("历史里的录音和参数都会删掉，常用语音不受影响。"), onDismissRequest = { clearOpen = false }) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(tr("取消"), onClick = { clearOpen = false }, modifier = Modifier.weight(1f))
+                TextButton(tr("清空"), onClick = { clip.stopIf { it.startsWith(ClipKeys.TTS + "hist|") }; vm.clearTtsHistory(); clearOpen = false },
+                    modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+            }
+        }
+    }
+}
+
+private fun backendLabel(id: String): String = when (id) {
+    com.taocrypt.micmask.TtsHub.MING -> "Ming"
+    com.taocrypt.micmask.TtsHub.REMOTE -> tr("远程服务")
+    else -> "GPT-SoVITS"
+}
+
+private fun voiceLabel(e: com.taocrypt.micmask.TtsHistory.Entry): String = when (e.backend) {
+    com.taocrypt.micmask.TtsHub.GSV -> RefFeatureStore.LABELS[e.voice]?.let { tr(it) } ?: e.voice
+    com.taocrypt.micmask.TtsHub.MING -> if (e.voice == com.taocrypt.micmask.MingVoices.BUILTIN) tr("内置（灵光）") else e.voice
+    else -> "-"
 }
 
 /** 切句方式（C2-20，对应桌面版 GPT-SoVITS cut0–cut5），默认按标点符号 */
