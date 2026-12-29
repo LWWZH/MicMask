@@ -2,9 +2,9 @@ name: 更新赞赏墙
 on:
   schedule:
     - cron: "17 */6 * * *"   # 每 6 小时：爱发电 → sponsors/sponsors.json；GitHub 贡献者 → sponsors/contributors.json（每次都跑）
-    # 后台快照 → sponsors/wall.json：CF 额度 UTC 0 点（北京 8 点）重置，通常下午就用完。
-    # GitHub 定时任务常晚到几小时甚至被跳过，所以 UTC 0–6 点（北京 8–14 点）每小时试一次，拿不到保留旧的，内容没变不提交
-    - cron: "5 0-6 * * *"
+    # 后台快照 → sponsors/wall.json：CF 额度 UTC 0 点（北京 8 点）重置，北京 10 点左右就用完。
+    # 额度北京 10 点左右就用完，只在 8:05、8:35、9:05、9:35 试；拿不到保留旧的，内容没变不提交
+    - cron: "5,35 0-1 * * *"
   workflow_dispatch:
     inputs:
       what:
