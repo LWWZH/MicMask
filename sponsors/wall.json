@@ -1,9 +1,9 @@
 {
  "format": 2,
  "source": "beacon",
- "updated": 1798177510,
- "count": 51,
- "total": 409.0,
+ "updated": 1798591445,
+ "count": 54,
+ "total": 434.0,
  "plans": [
   {
    "id": "5a2e6d94e42011f18ad35254001e7c00",
@@ -77,6 +77,16 @@
    "since": 1797229220,
    "last": 1797229220,
    "expire": 1805005220
+  },
+  {
+   "name": "觉见",
+   "avatar": "https://pic1.afdiancdn.com/user/9a984902007911f2a7db525400c8052f/avatar/333b975bd68e13b62b7a09fdfef5ab8b_w500_h500_s50.jpeg",
+   "remark": "加油",
+   "tier": "Taocryptの项目赞助",
+   "amount": 15,
+   "since": 1798213275,
+   "last": 1798213275,
+   "expire": 1805989275
   },
   {
    "name": "天域",
@@ -501,6 +511,25 @@
    "expire": 1800702417
   },
   {
+   "name": "爱发电用户_WgAw",
+   "avatar": "https://pic1.afdiancdn.com/default/avatar/avatar-blue.png",
+   "remark": "大家都不容易给你了。",
+   "tier": "Taocryptの项目赞助",
+   "amount": 5,
+   "since": 1798460217,
+   "last": 1798460217,
+   "expire": 1801138617
+  },
+  {
+   "name": "爱发电用户_TYKF",
+   "avatar": "https://pic1.afdiancdn.com/default/avatar/avatar-blue.png",
+   "tier": "Taocryptの项目赞助",
+   "amount": 5,
+   "since": 1798519676,
+   "last": 1798519676,
+   "expire": 1801198076
+  },
+  {
    "kind": "contributor",
    "name": "Shiro",
    "avatar": "https://q1.qlogo.cn/g?b=qq&nk=2365315406&s=100",
@@ -541,6 +570,27 @@
    "avatar": "https://q1.qlogo.cn/g?b=qq&nk=1478162631&s=100",
    "remark": "早期贡献用户",
    "since": 1795676016
+  },
+  {
+   "kind": "contributor",
+   "name": "声屿音创音频设备",
+   "avatar": "https://q1.qlogo.cn/g?b=qq&nk=3213844566&s=100",
+   "remark": "为本项目的「虚拟声卡」功能优化提供建议",
+   "since": 1798417344
+  },
+  {
+   "kind": "contributor",
+   "name": "天域9657",
+   "avatar": "https://q1.qlogo.cn/g?b=qq&nk=898341642&s=100",
+   "remark": "为本项目的「声纹识别」功能提供建议",
+   "since": 1798417442
+  },
+  {
+   "kind": "contributor",
+   "name": "学不会Blender不改名",
+   "avatar": "https://q1.qlogo.cn/g?b=qq&nk=1283928887&s=100",
+   "remark": "为本项目的「AI变声」功能优化提供建议",
+   "since": 1798417478
   }
  ],
  "contributors": [
@@ -549,7 +599,7 @@
    "name": "Taocrypt",
    "avatar_url": "https://avatars.githubusercontent.com/u/60217493?v=4",
    "html_url": "https://github.com/Taocrypt",
-   "contributions": 661,
+   "contributions": 663,
    "remark": "感谢每一位贡献者的付出"
   },
   {
@@ -561,6 +611,6 @@
    "remark": "Q群热心群友⁧~喵⁧殇绯"
   }
  ],
- "generated": 1798177510,
- "generated_at": "2026-12-25T05:45:10Z"
+ "generated": 1798591445,
+ "generated_at": "2026-12-30T00:44:05Z"
 }
